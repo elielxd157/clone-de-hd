@@ -185,7 +185,7 @@ static void plan_shrink(Dev *img, u64 T, Plan *pl)
 {
     u64 ss = img->sector, reserve, usable, need_disk = 0;
     int i, cross = -1, ncross = 0, bad = 0;
-    char msg[700], why[200] = "", s1[32], s2[32];
+    char msg[900], why[300] = "", s1[32], s2[32];
 
     memset(pl, 0, sizeof(*pl));
     pl->active = 1;
@@ -438,3 +438,77 @@ static void apply_shrink(Dev *d, Plan *pl)
     }
     printf("  Tabela de particoes ajustada.\n");
 }
+
+/* ------------------------------------------------------------------ */
+/* realinhamento das particoes em 1 MB (SSD / HD de setor 4K)          */
+/* ------------------------------------------------------------------ */
+
+/* Particoes criadas pelo XP comecam no setor 63: num SSD cada bloco de 4 KB do NTFS
+   cai sobre dois blocos fisicos. Ao gravar o destino, cada particao desalinhada passa
+   a comecar no proximo MB e termina no mesmo lugar (perde ate 1 MB no fim, que precisa
+   estar livre). Os dados da particao sao gravados deslocados; o resto, no lugar. */
+#define AL_MAX 32
+typedef struct {
+    int n;
+    struct {
+        PEnt p;          /* posicao original */
+        int fs;          /* 1 = NTFS, 2 = FAT32 */
+        u64 new_start, new_len, old_end;
+        int by_shrink;   /* o tamanho final e ajustado pela reducao (disco menor) */
+    } m[AL_MAX];
+} Align;
+
+/* trecho [pos, retorno) da origem: *dst = onde gravar no destino, ou ~0 = descartado */
+static u64 al_seg(const Align *al, u64 pos, u64 end, u64 *dst)
+{
+    u64 seg = end;
+    int i;
+    *dst = pos;
+    for (i = 0; al && i < al->n; i++) {
+        u64 s = al->m[i].p.start, keep = s + al->m[i].new_len, oe = al->m[i].old_end;
+        if (pos >= s && pos < oe) {
+            if (pos < keep) {
+                *dst = pos + (al->m[i].new_start - s);
+                return keep < end ? keep : end;
+            }
+            *dst = ~0ull;
+            return oe < end ? oe : end;
+        }
+        if (s > pos && s < seg) seg = s;
+    }
+    return seg;
+}
+
+/* grava dados da posicao "off" da origem no destino (ate "limit" bytes) */
+static int al_write(Dev *d, const Align *al, const u8 *buf, u32 len, u64 off, u64 limit)
+{
+    u64 pos = off, end = off + len, dst, q, n;
+    for (; pos < end; pos = q) {
+        q = al_seg(al, pos, end, &dst);
+        if (dst == ~0ull || dst >= limit) continue;
+        n = q - pos;
+        if (dst + n > limit) n = limit - dst;
+        if (dev_pwrite(d, buf + (pos - off), (u32)n, dst) != 0) return -1;
+    }
+    return 0;
+}
+
+/* le de volta do destino o que veio da posicao "off" da origem; 1 = tem trecho descartado */
+static int al_read(Dev *d, const Align *al, u8 *buf, u32 len, u64 off, int *dropped)
+{
+    u64 pos = off, end = off + len, dst, q;
+    *dropped = 0;
+    for (; pos < end; pos = q) {
+        q = al_seg(al, pos, end, &dst);
+        if (dst == ~0ull) { *dropped = 1; continue; }
+        if (dev_pread(d, buf + (pos - off), (u32)(q - pos), dst) != 0) return -1;
+    }
+    return 0;
+}
+
+/* definidas em alinhar.c (usa o leitor de arquivos e o registro, que vem depois) */
+static int g_aligned;
+static void plan_align(Dev *src, Plan *sh, Align *al);
+static void apply_align(Dev *d, Align *al);
+static int want_align(Opts *o, Dev *dst);
+static void ssd_advice(Dev *d, int zero_free);

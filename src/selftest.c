@@ -451,8 +451,15 @@ static void st_disks(void)
         DiskInfo di;
         if (disk_info(n, g_st_sysd, &di) != 0) continue;
         fmt_size(di.size, sz);
-        st_say("             disco %d: %s  %s  [%s]%s\n", n, sz, di.model, di.letters,
-               di.is_system ? "  <- Windows" : "");
+        {
+            Dev kd;
+            int nv = 0, ssd = 0;
+            char ks[16];
+            sprintf(ks, "%d", n);
+            if (dev_open(&kd, ks, 0) == 0) { ssd = disk_kind(&kd, &nv); dev_close(&kd); }
+            st_say("             disco %d: %s  %s  [%s]  %s%s\n", n, sz, di.model, di.letters,
+                   nv ? "SSD NVMe" : ssd ? "SSD" : "HD (ou tipo nao informado)", di.is_system ? "  <- Windows" : "");
+        }
         cnt++;
     }
     if (!cnt) { st_res(1, "nenhum disco acessivel: execute como Administrador"); return; }

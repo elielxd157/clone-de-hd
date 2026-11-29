@@ -11,6 +11,7 @@ typedef struct {
     u8 *zeros;
     u32 *crc;   /* CRC de cada bloco gravado inteiro (para a verificacao) */
     u8 *wrote;
+    Align *al;  /* realinhamento das particoes no destino */
 } ClCtx;
 
 static int cl_work(Pipe *p, Slot *sl, int w)
@@ -30,7 +31,7 @@ static int cl_consume(Pipe *p, Slot *sl)
     else if (sl->type == CH_ZERO || (sl->type == CH_FREE && c->bk.o->zero_free)) data = c->zeros;
     if (data && off < c->limit) {
         u32 n = off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len;
-        if (dev_pwrite(c->t, data, n, off) != 0) {
+        if ((c->al && c->al->n ? al_write(c->t, c->al, data, sl->len, off, c->limit) : dev_pwrite(c->t, data, n, off)) != 0) {
             char msg[200];
             snprintf(msg, sizeof(msg), "falha de escrita no disco de destino na posicao %llu MB",
                      (unsigned long long)(off >> 20));
@@ -52,6 +53,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     Dev sd, td;
     Plan *pl = NULL;
     static Plan plan;
+    static Align al;
     u64 T, nchunks, i;
     char s1[32], s2[32], msg[1400];
     Pipe pp;
@@ -104,6 +106,8 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
         plan_shrink(&sd, T, &plan); /* aborta aqui, sem gravar nada, se nao couber */
         pl = &plan;
     }
+    memset(&al, 0, sizeof(al));
+    if (want_align(o, &td) && td.sector == 512) plan_align(&sd, pl, &al);
     if (!o->yes) {
         snprintf(msg, sizeof(msg), "\nATENCAO: TODO o conteudo de %s sera APAGADO e substituido pela copia de %s!",
                  td.name, sd.name);
@@ -129,6 +133,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     cc.zeros = xalloc(CHUNK_SIZE);
     cc.crc = xalloc((size_t)nchunks * 4);
     cc.wrote = xalloc((size_t)nchunks);
+    cc.al = &al;
     pipe_init(&pp, nchunks, sd.size);
     pp.produce = bk_produce;
     pp.work = cl_work;
@@ -153,7 +158,9 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
             u64 off = i * CHUNK_SIZE;
             u32 len = (u32)((sd.size - off) < CHUNK_SIZE ? (sd.size - off) : CHUNK_SIZE);
             if (g_cancel) die("Operacao cancelada pelo usuario.");
-            if (cc.wrote[i] && (dev_pread(&td, buf, len, off) != 0 || (u32)crc32(0, buf, len) != cc.crc[i])) {
+            int drop = 0, r = 0;
+            if (cc.wrote[i]) r = al.n ? al_read(&td, &al, buf, len, off, &drop) : dev_pread(&td, buf, len, off);
+            if (cc.wrote[i] && !drop && (r != 0 || (u32)crc32(0, buf, len) != cc.crc[i])) {
                 snprintf(msg, sizeof(msg), "o disco de destino NAO confere na posicao %llu MB (disco com defeito?)",
                          (unsigned long long)(off >> 20));
                 die(msg);
@@ -175,6 +182,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
         td.size = td.size > T ? td.size : T;
     }
     printf("\nFinalizando...\n");
+    apply_align(&td, &al);
     if (pl) apply_shrink(&td, pl);
     if (td.size != sd.size) fix_gpt(&td);
     if (o->hwfix) {
@@ -188,6 +196,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
         DeviceIoControl(td.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &br, NULL);
     }
 #endif
+    ssd_advice(&td, o->zero_free);
     unlock_all();
     vss_end(1);
     dev_close(&sd);

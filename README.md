@@ -131,6 +131,30 @@ hdclone backup 0 E:\backup\pc-2026-11-29.hdc --base E:\backup\pc-2026-11-28.hdc
 - Dica: de tempos em tempos faça um completo novo, para a cadeia não ficar longa
   (se uma imagem antiga estragar, as seguintes dependem dela).
 
+## Passar para SSD (clone ou restauração)
+
+Clonar um HD para um SSD, ou restaurar num SSD a imagem de um HD, funciona como em
+qualquer disco (inclusive em SSD **menor**, se os dados couberem).
+
+- **Alinhamento em 1 MB** (opção "Alinhar partições do Windows XP em 1 MB", marcada
+  por padrão; na linha de comando é automático quando o destino é SSD, `--align`
+  força e `--no-align` desliga). Partições criadas pelo XP começam no setor 63 e ficam
+  desalinhadas no SSD (mais lentas e com mais desgaste). O hdclone grava cada uma
+  começando no MB seguinte, com o mesmo fim (fica até 1 MB menor; esse trecho precisa
+  estar livre, e ele confere antes). Ajusta a tabela de partições (inclusive partições
+  lógicas), o setor de boot e as **letras de unidade no registro do Windows**
+  (`MountedDevices`), para o C: continuar sendo C:. No primeiro boot o Windows faz uma
+  verificação de disco (chkdsk): deixe terminar.
+  - Só NTFS e FAT32 em disco MBR. Discos com Windows Vista ou mais novo não são
+    mexidos (o BCD guarda a posição das partições), e eles já costumam estar alinhados.
+- **No fim, se o destino for SSD**, o hdclone avisa:
+  - Windows XP em SSD **NVMe**: não inicia (o XP não tem driver NVMe). Use SSD SATA.
+  - Windows 7 em SSD NVMe sem a atualização **KB2990941**: não inicia.
+  - Windows 8/10/11: rodar `defrag C: /L` como Administrador depois do primeiro boot
+    (avisa o SSD do espaço livre, TRIM).
+- Não marque "Zerar espaço livre" num SSD: só gasta gravações.
+- O autoteste mostra se cada disco é HD, SSD ou SSD NVMe (no XP o Windows não informa).
+
 ## Clonar disco para disco
 
 Modo **Clonar disco** na interface (ou `hdclone clone <origem> <destino>`). Copia

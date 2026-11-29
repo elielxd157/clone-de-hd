@@ -305,6 +305,7 @@ typedef struct {
     u8 *zeros;
     ZSTD_DCtx *zd[8];
     ImgSrc *parent; /* incremental: imagem base */
+    Align *al;      /* realinhamento das particoes no destino */
 } RsCtx;
 
 static int rs_produce(Pipe *p, Slot *sl)
@@ -381,7 +382,8 @@ static int rs_consume(Pipe *p, Slot *sl)
     RsCtx *c = p->ctx;
     u64 off = sl->idx * CHUNK_SIZE;
     if (c->d && sl->out && off < c->limit &&
-        dev_pwrite(c->d, sl->out, off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len, off) != 0) {
+        (c->al && c->al->n ? al_write(c->d, c->al, sl->out, sl->len, off, c->limit)
+                           : dev_pwrite(c->d, sl->out, off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len, off)) != 0) {
         char msg[200];
         snprintf(msg, sizeof(msg), "falha de escrita no disco de destino na posicao %llu MB",
                  (unsigned long long)(off >> 20));
@@ -393,7 +395,7 @@ static int rs_consume(Pipe *p, Slot *sl)
 }
 
 /* processa a imagem; se d != NULL grava no disco (ate "limit" bytes) */
-static void process_image(const char *path, Dev *d, Opts *o, Hdr *h, Img *m, u64 limit)
+static void process_image(const char *path, Dev *d, Opts *o, Hdr *h, Img *m, u64 limit, Align *al)
 {
     u8 ftr[FTR_SIZE];
     Pipe pp;
@@ -414,6 +416,7 @@ static void process_image(const char *path, Dev *d, Opts *o, Hdr *h, Img *m, u64
     rc.o = o;
     rc.h = h;
     rc.limit = limit;
+    rc.al = al;
     rc.zeros = xalloc(CHUNK_SIZE);
     pipe_init(&pp, h->nchunks, h->size);
     pp.produce = rs_produce;
@@ -460,7 +463,7 @@ static void cmd_verify(const char *path)
     printf("\nVerificando %s\n", path);
     print_header(&h);
     printf("\n");
-    process_image(path, NULL, &o, &h, &m, 0);
+    process_image(path, NULL, &o, &h, &m, 0, NULL);
     img_close_part(&m);
     printf("\n\nImagem OK: todos os blocos conferem (CRC32).\n");
 }
@@ -471,7 +474,9 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     Hdr h;
     Dev d;
     Plan *pl = NULL;
+    static Align al;
     u64 T;
+    int align;
     char s1[32], s2[32], msg[800];
 
     if (img_open(&m, path, 0, 0) != 0) die("nao foi possivel abrir a imagem");
@@ -490,19 +495,24 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
        que ja exista com tamanho menor (simula um disco menor) */
     T = d.size;
     if (!d.is_device && (d.size == 0 || d.size >= h.size)) T = h.size;
-    if (T < h.size) {
+    memset(&al, 0, sizeof(al));
+    align = want_align(o, &d) && d.sector == 512;
+    if (T < h.size || align) {
         Dev v;
         static Plan plan;
-        printf("\nDestino menor que o original (%s < %s). Analisando a imagem...\n", s2, s1);
+        if (T < h.size) printf("\nDestino menor que o original (%s < %s). Analisando a imagem...\n", s2, s1);
         imgsrc_open(path);
         memset(&v, 0, sizeof(v));
         v.src = &g_is;
         v.size = h.size;
         v.sector = h.sector;
         v.disknum = -1;
-        plan_shrink(&v, T, &plan); /* aborta aqui (sem gravar nada) se nao couber */
+        if (T < h.size) {
+            plan_shrink(&v, T, &plan); /* aborta aqui (sem gravar nada) se nao couber */
+            pl = &plan;
+        }
+        if (align) plan_align(&v, pl, &al);
         imgsrc_close();
-        pl = &plan;
     }
     if (d.is_device) {
         if (d.sector != h.sector) {
@@ -528,7 +538,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     }
 
     printf("\nRestaurando...\n");
-    process_image(path, &d, o, &h, &m, T);
+    process_image(path, &d, o, &h, &m, T, &al);
     img_close_part(&m);
 
     if (!d.is_device) {
@@ -542,6 +552,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
         d.size = d.size > T ? d.size : T;
     }
     printf("\n\nFinalizando...\n");
+    apply_align(&d, &al);
     if (pl) apply_shrink(&d, pl);
     if (d.size != h.size) fix_gpt(&d);
     if (o->hwfix) {
@@ -555,6 +566,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
         DeviceIoControl(d.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &br, NULL);
     }
 #endif
+    ssd_advice(&d, o->zero_free);
     unlock_all();
     dev_close(&d);
     printf("Restauracao concluida!\n");

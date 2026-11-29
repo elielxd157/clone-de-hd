@@ -310,6 +310,7 @@ typedef struct {
     int resume;   /* continuar um backup interrompido */
     int hwfix;    /* preparar o Windows restaurado/clonado para outro hardware */
     const char *base; /* backup incremental: imagem base */
+    int align;    /* realinhar particoes em 1 MB: 1 = sim, -1 = nao, 0 = so se o destino for SSD */
 } Opts;
 
 static int g_vss_used; /* ultimo backup usou VSS */

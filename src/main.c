@@ -49,6 +49,8 @@ static void usage(void)
         "  -y           nao pedir confirmacao\n"
         "  --zero-free  grava zeros no espaco livre (mais lento, apaga dados antigos)\n"
         "  --hwfix      prepara o Windows para outro hardware (evita tela azul 0x7B)\n"
+        "  --align      restore/clone: alinha em 1 MB as particoes do XP (inicio no setor 63).\n"
+        "               Automatico quando o destino e um SSD; --no-align desliga.\n"
         "  --force      ignora avisos (volumes em uso, setor diferente)\n\n"
         "Exemplos:\n"
         "  hdclone backup 1 E:\\backup\\pc-sala.hdc\n"
@@ -143,6 +145,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--skip-restore-points")) o.skip_restore = 1;
         else if (!strcmp(argv[i], "--resume")) o.resume = 1;
         else if (!strcmp(argv[i], "--hwfix")) o.hwfix = 1;
+        else if (!strcmp(argv[i], "--align")) o.align = 1;
+        else if (!strcmp(argv[i], "--no-align")) o.align = -1;
         else if (!strcmp(argv[i], "--no-vss")) o.no_vss = 1;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "/?")) { usage(); return 0; }
         else if (!strcmp(argv[i], "--keep-sys")) o.keep_sys = 1;

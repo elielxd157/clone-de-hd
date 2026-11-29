@@ -25,7 +25,7 @@ enum {
     ID_LBL_DISK, ID_REFRESH, ID_LIST,
     ID_LBL_IMG, ID_PATH, ID_BROWSE, ID_IMGINFO,
     ID_GRP_OPT, ID_LBL_COMP, ID_COMP, ID_SPLIT, ID_RAW, ID_ZEROFREE, ID_VSS,
-    ID_START, ID_CANCEL, ID_PROGRESS, ID_STATUS, ID_LOG, ID_GRP_MODE, ID_INCR, ID_BASE, ID_BASEBR
+    ID_START, ID_CANCEL, ID_PROGRESS, ID_STATUS, ID_LOG, ID_GRP_MODE, ID_INCR, ID_BASE, ID_BASEBR, ID_ALIGN
 };
 
 #define WM_APP_LOG (WM_APP + 1)
@@ -332,6 +332,12 @@ static void set_mode(int m)
     EnableWindow(GetDlgItem(g_hwnd, ID_HWFIX), rs || cl);
     EnableWindow(GetDlgItem(g_hwnd, ID_SKIPRP), bk || cl);
     EnableWindow(GetDlgItem(g_hwnd, ID_INCR), bk);
+    /* mesma linha: "Incremental" no backup, "Alinhar" na restauracao e no clone */
+    ShowWindow(GetDlgItem(g_hwnd, ID_INCR), bk ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_base, bk ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(g_hwnd, ID_BASEBR), bk ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(g_hwnd, ID_ALIGN), bk ? SW_HIDE : SW_SHOW);
+    EnableWindow(GetDlgItem(g_hwnd, ID_ALIGN), rs || cl);
     EnableWindow(g_base, bk && IsDlgButtonChecked(g_hwnd, ID_INCR) == BST_CHECKED);
     EnableWindow(GetDlgItem(g_hwnd, ID_BASEBR), bk && IsDlgButtonChecked(g_hwnd, ID_INCR) == BST_CHECKED);
     SetDlgItemTextW(g_hwnd, ID_START, bk   ? L"Iniciar backup"
@@ -365,6 +371,7 @@ static void set_running(int r)
         EnableWindow(GetDlgItem(g_hwnd, ID_INCR), FALSE);
         EnableWindow(g_base, FALSE);
         EnableWindow(GetDlgItem(g_hwnd, ID_BASEBR), FALSE);
+        EnableWindow(GetDlgItem(g_hwnd, ID_ALIGN), FALSE);
         EnableWindow(g_target, FALSE);
     } else {
         set_mode(g_mode);
@@ -496,6 +503,7 @@ static void start(void)
         g_job.o.no_vss = IsDlgButtonChecked(g_hwnd, ID_VSS) != BST_CHECKED;
         g_job.o.keep_sys = IsDlgButtonChecked(g_hwnd, ID_KEEPSYS) != BST_CHECKED;
         g_job.o.verify = IsDlgButtonChecked(g_hwnd, ID_VERIFY) == BST_CHECKED;
+        g_job.o.align = g_mode == MODE_BACKUP ? 0 : IsDlgButtonChecked(g_hwnd, ID_ALIGN) == BST_CHECKED ? 1 : -1;
         g_job.o.skip_restore = IsDlgButtonChecked(g_hwnd, ID_SKIPRP) == BST_CHECKED;
         if (!strchr(g_job.path, '.') || strrchr(g_job.path, '.') < strrchr(g_job.path, '\\')) {
             strcat(g_job.path, ".hdc");
@@ -556,6 +564,7 @@ static void start(void)
         g_job.o.zero_free = IsDlgButtonChecked(g_hwnd, ID_ZEROFREE) == BST_CHECKED;
         g_job.o.hwfix = IsDlgButtonChecked(g_hwnd, ID_HWFIX) == BST_CHECKED;
         g_job.o.verify = IsDlgButtonChecked(g_hwnd, ID_VERIFY) == BST_CHECKED;
+        g_job.o.align = g_mode == MODE_BACKUP ? 0 : IsDlgButtonChecked(g_hwnd, ID_ALIGN) == BST_CHECKED ? 1 : -1;
         swprintf(t, 1200,
                  L"ATENÇÃO: TODOS OS DADOS DO DISCO ABAIXO SERÃO APAGADOS!\n\n"
                  L"    Disco %d  -  %ls\n    %ls\n    Unidades: %ls\n\n"
@@ -585,6 +594,7 @@ static void start(void)
         g_job.o.no_vss = IsDlgButtonChecked(g_hwnd, ID_VSS) != BST_CHECKED;
         g_job.o.keep_sys = IsDlgButtonChecked(g_hwnd, ID_KEEPSYS) != BST_CHECKED;
         g_job.o.verify = IsDlgButtonChecked(g_hwnd, ID_VERIFY) == BST_CHECKED;
+        g_job.o.align = g_mode == MODE_BACKUP ? 0 : IsDlgButtonChecked(g_hwnd, ID_ALIGN) == BST_CHECKED ? 1 : -1;
         g_job.o.zero_free = IsDlgButtonChecked(g_hwnd, ID_ZEROFREE) == BST_CHECKED;
         g_job.o.hwfix = IsDlgButtonChecked(g_hwnd, ID_HWFIX) == BST_CHECKED;
         g_job.o.skip_restore = IsDlgButtonChecked(g_hwnd, ID_SKIPRP) == BST_CHECKED;
@@ -735,6 +745,9 @@ static void create_controls(void)
     ctl(L"BUTTON", L"Incremental: só o que mudou desde", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 440, 232, 20, ID_INCR);
     g_base = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 258, 438, 322, 22, ID_BASE);
     ctl(L"BUTTON", L"...", BS_PUSHBUTTON | WS_TABSTOP, 586, 437, 34, 24, ID_BASEBR);
+    ctl(L"BUTTON", L"Alinhar partições do Windows XP em 1 MB (recomendado para SSD)", BS_AUTOCHECKBOX | WS_TABSTOP,
+        24, 440, 596, 20, ID_ALIGN);
+    CheckDlgButton(g_hwnd, ID_ALIGN, BST_CHECKED);
     CheckDlgButton(g_hwnd, ID_KEEPSYS, BST_CHECKED);
     CheckDlgButton(g_hwnd, ID_VSS, BST_CHECKED);
 
@@ -841,11 +854,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_close_after) DestroyWindow(h);
             return 0;
         }
-        if (ok && (mode == MODE_CLONE || (mode == MODE_RESTORE && g_job.o.hwfix))) {
+        if (ok && (mode == MODE_CLONE || (mode == MODE_RESTORE && (g_job.o.hwfix || g_aligned)))) {
             wchar_t t[1200];
             SendMessageW(g_prog, PBM_SETPOS, 1000, 0);
             SetWindowTextW(g_status, L"Concluído com sucesso.");
-            swprintf(t, 1200, L"%ls concluído com sucesso!%ls%ls%ls%ls%ls",
+            swprintf(t, 1200, L"%ls concluído com sucesso!%ls%ls%ls%ls%ls%ls",
                      mode == MODE_CLONE ? L"Clone" : L"Restauração",
                      mode == MODE_CLONE && g_vss_used ? L"\n\nCópia consistente feita com VSS." : L"",
                      g_job.o.verify ? L"\n\nO disco de destino foi lido de volta e conferido." : L"",
@@ -853,6 +866,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                 L"Windows pode fazer uma verificação (chkdsk): deixe terminar." : L"",
                      g_job.o.hwfix ? L"\n\nO Windows foi preparado para funcionar em outro hardware "
                                      L"(veja os detalhes no registro abaixo)." : L"",
+                     g_aligned ? L"\n\nAs partições do Windows XP foram alinhadas em 1 MB (melhor desempenho no "
+                                 L"SSD). No primeiro boot o Windows faz uma verificação de disco: deixe terminar."
+                               : L"",
                      mode == MODE_CLONE ? L"\n\nIMPORTANTE: antes de dar boot pelo disco novo, desligue o PC e "
                                           L"remova (ou desconecte) o disco antigo. Com os dois ligados, o Windows "
                                           L"pode confundir os discos, que são idênticos." : L"");
