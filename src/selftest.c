@@ -524,14 +524,29 @@ static void st_cmap(void)
     if (!GetDiskFreeSpaceExA("C:\\", &av, &tot, &fr)) { st_res(2, "Windows nao informou o espaco do C:"); return; }
     wused = tot.QuadPart - fr.QuadPart;
     fmt_size(used, s1);
-    fmt_size(wused, s2);
-    {
-        u64 diff = used > wused ? used - wused : wused - used, tol = tot.QuadPart / 100 + 256ull * 1024 * 1024;
-        ST_CHECK(diff <= tol, "espaco usado no C: lido pelo hdclone = %s; segundo o Windows = %s", s1, s2);
-        if (used < wused && diff > 256ull * 1024 * 1024)
-            st_say("             a diferenca costuma ser o \"armazenamento reservado\" do Windows 10/11: a parte\n"
-                   "             reservada ainda vazia conta como usada para o Windows, mas e espaco livre no\n"
-                   "             disco e nao precisa entrar na imagem (veja: fsutil storagereserve query C:)\n");
+    {   /* referencia: clusters ocupados segundo o proprio NTFS (o "usado" do Explorer inclui a
+           parte vazia do armazenamento reservado do Windows 10/11, que e espaco livre no disco) */
+        NTFS_VOLUME_DATA_BUFFER nv;
+        DWORD br;
+        u64 nused = 0, diff, tol;
+        HANDLE hv = CreateFileA("\\\\.\\C:", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (hv != INVALID_HANDLE_VALUE) {
+            if (DeviceIoControl(hv, FSCTL_GET_NTFS_VOLUME_DATA, NULL, 0, &nv, sizeof(nv), &br, NULL))
+                nused = (u64)(nv.TotalClusters.QuadPart - nv.FreeClusters.QuadPart) * nv.BytesPerCluster;
+            CloseHandle(hv);
+        }
+        if (!nused) nused = wused;
+        fmt_size(nused, s2);
+        diff = used > nused ? used - nused : nused - used;
+        tol = tot.QuadPart / 200 + 256ull * 1024 * 1024; /* o NTFS grava o mapa no disco aos poucos */
+        ST_CHECK(diff <= tol, "espaco usado no C: lido pelo hdclone = %s; segundo o NTFS = %s", s1, s2);
+        if (wused > nused + 256ull * 1024 * 1024) {
+            char s3[32], s4[32];
+            fmt_size(wused, s3);
+            fmt_size(wused - nused, s4);
+            st_say("             o Windows mostra %s usados: inclui %s do \"armazenamento reservado\" ainda\n"
+                   "             vazio, que e espaco livre no disco e nao entra na imagem\n", s3, s4);
+        }
     }
 }
 
