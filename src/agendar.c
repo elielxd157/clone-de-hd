@@ -86,6 +86,25 @@ static int auto_scan(const char *dir, const char *base, AImg *a)
     return n;
 }
 
+/* a mais nova? (data de criacao; no mesmo segundo, o nome: data e sufixo -2, -3...) */
+static int auto_newer(const AImg *x, const AImg *y)
+{
+    const char *a = base_name(x->path), *b = base_name(y->path);
+    size_t la = strlen(a), lb = strlen(b);
+    int ka = 1, kb = 1, c;
+    if (x->h.created != y->h.created) return x->h.created > y->h.created;
+    /* "nome-AAAA-MM-DD_HHMM[-k].hdc": compara ate o HHMM e depois o k */
+    if (la > 4) la -= 4;
+    if (lb > 4) lb -= 4;
+    if (la > 2 && a[la - 2] == '-' ) { ka = a[la - 1] - '0'; la -= 2; }
+    else if (la > 3 && a[la - 3] == '-') { ka = atoi(a + la - 2); la -= 3; }
+    if (lb > 2 && b[lb - 2] == '-') { kb = b[lb - 1] - '0'; lb -= 2; }
+    else if (lb > 3 && b[lb - 3] == '-') { kb = atoi(b + lb - 2); lb -= 3; }
+    c = strncmp(a, b, la < lb ? la : lb);
+    if (c) return c > 0;
+    return ka > kb;
+}
+
 static void auto_note(const char *dir, const char *line)
 {
     char p[760], t[64];
@@ -159,7 +178,7 @@ static void cmd_auto(const char *disk, const char *prefix, Opts *o, int full_eve
             image_delete(a[i].path);
         }
     for (i = 0; i < n; i++)
-        if (a[i].valid && a[i].root >= 0 && (latest < 0 || a[i].h.created > a[latest].h.created)) latest = i;
+        if (a[i].valid && a[i].root >= 0 && (latest < 0 || auto_newer(&a[i], &a[latest]))) latest = i;
     need_full = latest < 0 || full_every == 0 || !a[latest].hashes || a[latest].h.size != dsize ||
                 (i64)now - (i64)a[a[latest].root].h.created >= (i64)full_every * 86400;
     snprintf(name, sizeof(name), "%s%s-%04d-%02d-%02d_%02d%02d.hdc", dir, base, tm ? tm->tm_year + 1900 : 0,
@@ -188,15 +207,26 @@ static void cmd_auto(const char *disk, const char *prefix, Opts *o, int full_eve
         auto_note(dir, line);
     }
 
-    /* mantem so as "keep" series (completa + incrementais) mais recentes */
+    /* mantem so as "keep" series (completa + incrementais) mais recentes; a serie do
+       backup que acabou de ser feito nunca e apagada */
     n = auto_scan(dir, base, a);
     {
-        int roots[AUTO_MAX], nr = 0, r, j;
-        for (i = 0; i < n; i++)
+        int roots[AUTO_MAX], nr = 0, r, j, mine = -1;
+        for (i = 0; i < n; i++) {
             if (a[i].valid && !(a[i].h.flags & HF_INCR)) roots[nr++] = i;
-        for (r = 0; r < nr; r++) /* mais nova primeiro */
+            if (!strcmp(a[i].path, name)) mine = a[i].root;
+        }
+        if (mine < 0) { /* nao achou a imagem nova: por seguranca, nao apaga nada */
+            auto_note(dir, "aviso: imagem nova nao encontrada na pasta; nada foi apagado");
+            return;
+        }
+        for (r = 0; r < nr; r++) /* a da imagem nova primeiro, depois a mais nova */
             for (j = r + 1; j < nr; j++)
-                if (a[roots[j]].h.created > a[roots[r]].h.created) { int t = roots[r]; roots[r] = roots[j]; roots[j] = t; }
+                if (roots[j] == mine || (roots[r] != mine && auto_newer(&a[roots[j]], &a[roots[r]]))) {
+                    int t = roots[r];
+                    roots[r] = roots[j];
+                    roots[j] = t;
+                }
         for (r = keep; r < nr; r++)
             for (i = 0; i < n; i++)
                 if (a[i].root == roots[r]) {
