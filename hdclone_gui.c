@@ -25,7 +25,7 @@ enum {
     ID_LBL_DISK, ID_REFRESH, ID_LIST,
     ID_LBL_IMG, ID_PATH, ID_BROWSE, ID_IMGINFO,
     ID_GRP_OPT, ID_LBL_COMP, ID_COMP, ID_SPLIT, ID_RAW, ID_ZEROFREE, ID_VSS,
-    ID_START, ID_CANCEL, ID_PROGRESS, ID_STATUS, ID_LOG, ID_GRP_MODE, ID_INCR, ID_BASE, ID_BASEBR, ID_ALIGN
+    ID_START, ID_CANCEL, ID_PROGRESS, ID_STATUS, ID_LOG, ID_GRP_MODE, ID_INCR, ID_BASE, ID_BASEBR, ID_ALIGN, ID_EXPAND, ID_SCHED, ID_LBL_PART, ID_PART, ID_MERGE
 };
 
 #define WM_APP_LOG (WM_APP + 1)
@@ -38,12 +38,14 @@ enum {
 #define MODE_EXPLORE 3
 #define MODE_CLONE 4
 #define MODE_SELFTEST 5 /* nao e um modo da tela: so o trabalho do botao Autoteste */
+#define MODE_MERGE 6    /* botao "Juntar incrementais" (modo Verificar) */
 
 typedef struct {
     int mode;
     char disk[16];
     char path[MAX_PATH * 2];
-    char base[MAX_PATH * 2]; /* backup incremental: imagem base */
+    char base[MAX_PATH * 2]; /* backup incremental: imagem base; juntar: imagem nova */
+    int delete_old;          /* juntar: apagar a cadeia antiga depois de conferir */
     Opts o;
 } Job;
 
@@ -53,7 +55,7 @@ typedef struct {
     unsigned long eta;
 } Prog;
 
-static HWND g_hwnd, g_list, g_log, g_prog, g_status, g_path, g_imginfo, g_comp, g_target, g_base;
+static HWND g_hwnd, g_list, g_log, g_prog, g_status, g_path, g_imginfo, g_comp, g_target, g_base, g_part;
 static HFONT g_font, g_bold;
 static int g_mode = MODE_BACKUP;
 static int g_running, g_close_after, g_job_sysdisk;
@@ -124,6 +126,7 @@ static DWORD WINAPI worker(LPVOID arg)
         else if (j->mode == MODE_RESTORE) cmd_restore(j->path, j->disk, &j->o);
         else if (j->mode == MODE_CLONE) cmd_clone(j->disk, j->path, &j->o);
         else if (j->mode == MODE_SELFTEST) cmd_selftest();
+        else if (j->mode == MODE_MERGE) cmd_merge(j->path, j->base, &j->o, j->delete_old);
         else if (j->mode == MODE_EXPLORE) {
             printf("Abrindo a imagem para recuperar arquivos...\n");
             open_virtual(j->path);
@@ -200,6 +203,55 @@ static int peek_header(const char *path, Hdr *h)
     return memcmp(b, "HDCLONE", 8) == 0 && le32(b + 508) == (u32)crc32(0, b, 508) && le32(b + 8) > 3 ? -3 : -2;
 }
 
+/* modo Restaurar: lista "disco inteiro" + cada particao da imagem (so se a imagem tem indice) */
+static char g_part_path[MAX_PATH * 2] = "\1";
+static void fill_parts(const char *path)
+{
+    static ImgSrc is;
+    PTable *t;
+    jmp_buf jb;
+    Hdr h;
+    if (!strcmp(path, g_part_path)) return;
+    snprintf(g_part_path, sizeof(g_part_path), "%s", path);
+    SendMessageW(g_part, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_part, CB_ADDSTRING, 0, (LPARAM)L"Disco inteiro (todas as partições)");
+    SendMessageW(g_part, CB_SETCURSEL, 0, 0);
+    if (g_running || peek_header(path, &h) != 0 || !(t = malloc(sizeof(PTable)))) return;
+    {
+        Img m;
+        u8 *raw = NULL;
+        int ok = img_open(&m, path, 0, 0) == 0;
+        if (ok) { ok = idx_read(&m, path, h.nchunks, &raw, NULL) == 0; img_close_part(&m); }
+        free(raw);
+        if (!ok) { free(t); return; } /* sem indice: abrir levaria muito tempo */
+    }
+    g_quiet = 1;
+    g_die_jmp = &jb;
+    if (setjmp(jb) == 0) {
+        Dev v;
+        int i;
+        imgsrc_init(&is, path, 0);
+        memset(&v, 0, sizeof(v));
+        v.src = &is;
+        v.size = is.h.size;
+        v.sector = is.h.sector;
+        v.disknum = -1;
+        if (list_parts(&v, t) == 0)
+            for (i = 0; i < t->n; i++) {
+                wchar_t w[200], sz[32], fs[16];
+                fmt_sizew(t->p[i].len, sz);
+                MultiByteToWideChar(CP_ACP, 0, fs_name_at(&v, t->p[i].start), -1, fs, 16);
+                swprintf(w, 200, L"Só a partição %d:  %ls  %ls  (em %llu MB)", i + 1, fs, sz,
+                         (unsigned long long)(t->p[i].start >> 20));
+                SendMessageW(g_part, CB_ADDSTRING, 0, (LPARAM)w);
+            }
+        imgsrc_close_s(&is);
+    }
+    g_die_jmp = NULL;
+    g_quiet = 0;
+    free(t);
+}
+
 static void update_imginfo(void)
 {
     char path[MAX_PATH * 2];
@@ -217,6 +269,7 @@ static void update_imginfo(void)
         if (!w[0]) { SetWindowTextW(g_imginfo, L""); return; }
         WideCharToMultiByte(CP_ACP, 0, w, -1, path, sizeof(path), NULL, NULL);
     }
+    if (g_mode == MODE_RESTORE) fill_parts(path);
     r = peek_header(path, &h);
     if (r == -1) { SetWindowTextW(g_imginfo, L"Arquivo não encontrado."); return; }
     if (r == -2) { SetWindowTextW(g_imginfo, L"Este arquivo não é uma imagem do hdclone válida."); return; }
@@ -338,6 +391,16 @@ static void set_mode(int m)
     ShowWindow(GetDlgItem(g_hwnd, ID_BASEBR), bk ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(g_hwnd, ID_ALIGN), bk ? SW_HIDE : SW_SHOW);
     EnableWindow(GetDlgItem(g_hwnd, ID_ALIGN), rs || cl);
+    ShowWindow(GetDlgItem(g_hwnd, ID_EXPAND), bk ? SW_HIDE : SW_SHOW);
+    EnableWindow(GetDlgItem(g_hwnd, ID_EXPAND), rs || cl);
+    /* ultima linha: agendar (backup), particao (restaurar), juntar (verificar) */
+    ShowWindow(GetDlgItem(g_hwnd, ID_SCHED), bk ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(g_hwnd, ID_SCHED), bk);
+    ShowWindow(GetDlgItem(g_hwnd, ID_LBL_PART), rs ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_part, rs ? SW_SHOW : SW_HIDE);
+    EnableWindow(g_part, rs);
+    ShowWindow(GetDlgItem(g_hwnd, ID_MERGE), m == MODE_VERIFY ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(g_hwnd, ID_MERGE), m == MODE_VERIFY);
     EnableWindow(g_base, bk && IsDlgButtonChecked(g_hwnd, ID_INCR) == BST_CHECKED);
     EnableWindow(GetDlgItem(g_hwnd, ID_BASEBR), bk && IsDlgButtonChecked(g_hwnd, ID_INCR) == BST_CHECKED);
     SetDlgItemTextW(g_hwnd, ID_START, bk   ? L"Iniciar backup"
@@ -372,6 +435,10 @@ static void set_running(int r)
         EnableWindow(g_base, FALSE);
         EnableWindow(GetDlgItem(g_hwnd, ID_BASEBR), FALSE);
         EnableWindow(GetDlgItem(g_hwnd, ID_ALIGN), FALSE);
+        EnableWindow(GetDlgItem(g_hwnd, ID_EXPAND), FALSE);
+        EnableWindow(GetDlgItem(g_hwnd, ID_SCHED), FALSE);
+        EnableWindow(g_part, FALSE);
+        EnableWindow(GetDlgItem(g_hwnd, ID_MERGE), FALSE);
         EnableWindow(g_target, FALSE);
     } else {
         set_mode(g_mode);
@@ -555,7 +622,10 @@ static void start(void)
             return;
         }
         fmt_sizew(h.size, isz);
-        if (d->is_system) {
+        g_job.o.part = (int)SendMessageW(g_part, CB_GETCURSEL, 0, 0);
+        if (g_job.o.part < 0) g_job.o.part = 0;
+        g_job.o.no_expand = IsDlgButtonChecked(g_hwnd, ID_EXPAND) != BST_CHECKED;
+        if (d->is_system && !g_job.o.part) {
             msgbox(L"Não é possível restaurar sobre o disco do Windows que está em uso.\n\n"
                    L"Para restaurar o disco do sistema, inicie o computador por um pendrive "
                    L"WinPE / Hiren's BootCD PE e execute o hdclone a partir dele.", MB_ICONERROR);
@@ -565,6 +635,18 @@ static void start(void)
         g_job.o.hwfix = IsDlgButtonChecked(g_hwnd, ID_HWFIX) == BST_CHECKED;
         g_job.o.verify = IsDlgButtonChecked(g_hwnd, ID_VERIFY) == BST_CHECKED;
         g_job.o.align = g_mode == MODE_BACKUP ? 0 : IsDlgButtonChecked(g_hwnd, ID_ALIGN) == BST_CHECKED ? 1 : -1;
+        if (g_job.o.part) {
+            wchar_t pl[200];
+            SendMessageW(g_part, CB_GETLBTEXT, g_job.o.part, (LPARAM)pl);
+            swprintf(t, 1200,
+                     L"ATENÇÃO: a partição abaixo do disco %d será APAGADA e substituída pela da imagem:\n\n"
+                     L"    %ls\n\n    Disco %d  -  %ls\n    %ls\n\n"
+                     L"O resto do disco não é alterado. O disco precisa ter uma partição na mesma posição "
+                     L"(o hdclone confere antes de gravar).\n\nTem certeza que deseja continuar?",
+                     d->num, pl, d->num, sz, model);
+            if (MessageBoxW(g_hwnd, t, APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+            goto go;
+        }
         swprintf(t, 1200,
                  L"ATENÇÃO: TODOS OS DADOS DO DISCO ABAIXO SERÃO APAGADOS!\n\n"
                  L"    Disco %d  -  %ls\n    %ls\n    Unidades: %ls\n\n"
@@ -575,6 +657,9 @@ static void start(void)
                      ? L"\nO disco de destino é MENOR que o original: a última partição será reduzida, "
                        L"se os dados couberem. O hdclone confere isso antes de gravar; se não couber, "
                        L"ele avisa o tamanho mínimo e o disco não é alterado.\n\n"
+                     : d->size > h.size + 16 * MIB && !g_job.o.no_expand
+                     ? L"\nO disco de destino é MAIOR: a última partição (NTFS) será aumentada para usar o "
+                       L"disco todo.\n\n"
                      : L"");
         if (MessageBoxW(g_hwnd, t, APP_TITLE, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
     } else if (g_mode == MODE_CLONE) {
@@ -598,6 +683,7 @@ static void start(void)
         g_job.o.zero_free = IsDlgButtonChecked(g_hwnd, ID_ZEROFREE) == BST_CHECKED;
         g_job.o.hwfix = IsDlgButtonChecked(g_hwnd, ID_HWFIX) == BST_CHECKED;
         g_job.o.skip_restore = IsDlgButtonChecked(g_hwnd, ID_SKIPRP) == BST_CHECKED;
+        g_job.o.no_expand = IsDlgButtonChecked(g_hwnd, ID_EXPAND) != BST_CHECKED;
         g_job_sysdisk = d->is_system;
         fmt_sizew(tg->size, tsz);
         MultiByteToWideChar(CP_ACP, 0, tg->model[0] ? tg->model : "(desconhecido)", -1, tmodel, 160);
@@ -626,6 +712,7 @@ static void start(void)
         }
     }
 
+go:
     SetWindowTextW(g_log, L"");
     SendMessageW(g_prog, PBM_SETPOS, 0, 0);
     SetWindowTextW(g_status, L"Iniciando...");
@@ -637,6 +724,237 @@ static void start(void)
         if (!th) { set_running(0); msgbox(L"Não foi possível iniciar a operação.", MB_ICONERROR); return; }
         CloseHandle(th);
     }
+}
+
+/* modo Verificar: juntar a cadeia de incrementais numa imagem completa */
+static void start_merge(void)
+{
+    Hdr h;
+    wchar_t file[MAX_PATH * 2], *dot;
+    OPENFILENAMEW of;
+    BOOL bad = FALSE;
+    int a;
+    if (g_running) return;
+    if (!get_path(g_job.path, sizeof(g_job.path))) { msgbox(L"Escolha a imagem (a última incremental da série).", MB_ICONINFORMATION); return; }
+    if (peek_header(g_job.path, &h) != 0) { msgbox(L"Este arquivo não é uma imagem do hdclone válida.", MB_ICONERROR); return; }
+    if (!(h.flags & HF_INCR)) { msgbox(L"Esta imagem não é incremental: ela já é uma imagem completa.", MB_ICONINFORMATION); return; }
+    GetWindowTextW(g_path, file, MAX_PATH * 2);
+    dot = wcsrchr(file, L'.');
+    if (dot && dot > wcsrchr(file, L'\\')) *dot = 0;
+    if (wcslen(file) < MAX_PATH * 2 - 16) wcscat(file, L"-completa.hdc");
+    memset(&of, 0, sizeof(of));
+    of.lStructSize = OPENFILENAME_SIZE_VERSION_400W;
+    of.hwndOwner = g_hwnd;
+    of.lpstrFilter = L"Imagens do hdclone (*.hdc)\0*.hdc\0";
+    of.lpstrFile = file;
+    of.nMaxFile = MAX_PATH * 2;
+    of.lpstrDefExt = L"hdc";
+    of.lpstrTitle = L"Salvar a imagem completa como";
+    of.Flags = OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
+    if (!GetSaveFileNameW(&of)) return;
+    {
+        char p0[MAX_PATH * 2];
+        int jmode = g_mode;
+        snprintf(p0, sizeof(p0), "%s", g_job.path);
+        memset(&g_job, 0, sizeof(g_job));
+        g_job.mode = MODE_MERGE;
+        (void)jmode;
+        snprintf(g_job.path, sizeof(g_job.path), "%s", p0);
+    }
+    WideCharToMultiByte(CP_ACP, 0, file, -1, g_job.base, sizeof(g_job.base), NULL, &bad);
+    if (bad) { msgbox(L"O nome do arquivo contém caracteres não suportados.", MB_ICONERROR); return; }
+    a = MessageBoxW(g_hwnd,
+                    L"A imagem completa nova não depende das antigas.\n\n"
+                    L"Apagar a série antiga (completa + incrementais) depois que a nova for conferida?\n\n"
+                    L"Sim: apaga depois de conferir.   Não: mantém as antigas.",
+                    APP_TITLE, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if (a == IDCANCEL) return;
+    g_job.delete_old = a == IDYES;
+    g_job.o.verify = 1;
+    g_job.o.split = IsDlgButtonChecked(g_hwnd, ID_SPLIT) ? 4000ull * 1024 * 1024 : 0;
+    g_job.o.yes = 1;
+    SetWindowTextW(g_log, L"");
+    SendMessageW(g_prog, PBM_SETPOS, 0, 0);
+    SetWindowTextW(g_status, L"Juntando imagens...");
+    g_cancel = 0;
+    set_running(1);
+    {
+        DWORD tid;
+        HANDLE th = CreateThread(NULL, 0, worker, &g_job, 0, &tid);
+        if (!th) { set_running(0); return; }
+        CloseHandle(th);
+    }
+}
+
+/* ---- janela "Agendar backup automatico" ---- */
+static BOOL CALLBACK set_font_cb(HWND h, LPARAM f);
+enum { IDS_FREQ = 900, IDS_DAY, IDS_TIME, IDS_FULL, IDS_KEEP, IDS_VERIFY, IDS_OK, IDS_DEL, IDS_CLOSE };
+static HWND g_sw;
+static int g_sw_done;
+static char g_sw_disk[16], g_sw_prefix[MAX_PATH * 2];
+
+static HWND sctl(const wchar_t *cls, const wchar_t *txt, DWORD style, int x, int y, int w, int h, int id)
+{
+    return CreateWindowExW(!wcscmp(cls, L"EDIT") ? WS_EX_CLIENTEDGE : 0, cls, txt, WS_CHILD | WS_VISIBLE | style, S(x),
+                           S(y), S(w), S(h), g_sw, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+}
+
+static void sched_apply(int remove_it)
+{
+    static const int fulls[] = {7, 15, 30, 60}, keeps[] = {1, 2, 3, 5}, lv[] = {1, 3, 9, 3};
+    Sched sc;
+    Opts o;
+    wchar_t tw[16];
+    char ta[16];
+    int h = -1, mi = -1, ci, r;
+    memset(&o, 0, sizeof(o));
+    memset(&sc, 0, sizeof(sc));
+    SetWindowTextW(g_log, L"");
+    if (remove_it) {
+        schedule_task(g_sw_disk, g_sw_prefix, NULL, &o);
+        msgbox(L"Agendamento removido (veja o registro na janela principal).", MB_ICONINFORMATION);
+        return;
+    }
+    GetDlgItemTextW(g_sw, IDS_TIME, tw, 16);
+    WideCharToMultiByte(CP_ACP, 0, tw, -1, ta, sizeof(ta), NULL, NULL);
+    if (sscanf(ta, "%d:%d", &h, &mi) != 2 || h < 0 || h > 23 || mi < 0 || mi > 59) {
+        MessageBoxW(g_sw, L"Hora inválida. Use o formato HH:MM, por exemplo 22:00.", APP_TITLE, MB_ICONERROR);
+        return;
+    }
+    snprintf(sc.at, sizeof(sc.at), "%02d:%02d", h, mi);
+    sc.weekday = SendDlgItemMessageW(g_sw, IDS_FREQ, CB_GETCURSEL, 0, 0) == 1
+                     ? (int)SendDlgItemMessageW(g_sw, IDS_DAY, CB_GETCURSEL, 0, 0) : -1;
+    sc.full_every = fulls[SendDlgItemMessageW(g_sw, IDS_FULL, CB_GETCURSEL, 0, 0) & 3];
+    sc.keep = keeps[SendDlgItemMessageW(g_sw, IDS_KEEP, CB_GETCURSEL, 0, 0) & 3];
+    ci = (int)SendMessageW(g_comp, CB_GETCURSEL, 0, 0);
+    o.level = lv[ci < 0 || ci > 3 ? 1 : ci];
+    o.verify = IsDlgButtonChecked(g_sw, IDS_VERIFY) == BST_CHECKED;
+    o.skip_restore = IsDlgButtonChecked(g_hwnd, ID_SKIPRP) == BST_CHECKED;
+    o.no_vss = IsDlgButtonChecked(g_hwnd, ID_VSS) != BST_CHECKED;
+    r = schedule_task(g_sw_disk, g_sw_prefix, &sc, &o);
+    if (r == 0) {
+        MessageBoxW(g_sw, L"Backup automático agendado!\n\nO primeiro backup será completo; os seguintes, "
+                          L"incrementais (só o que mudou). Um completo novo é feito no intervalo escolhido e as "
+                          L"séries antigas são apagadas sozinhas.\n\nO disco de destino precisa estar ligado no "
+                          L"horário. O histórico fica em hdclone-auto.log, na pasta das imagens.",
+                    APP_TITLE, MB_ICONINFORMATION);
+        DestroyWindow(g_sw);
+    } else {
+        MessageBoxW(g_sw, L"Não foi possível agendar. Veja os detalhes no registro da janela principal.", APP_TITLE,
+                    MB_ICONERROR);
+    }
+}
+
+static LRESULT CALLBACK sched_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDS_FREQ:
+            if (HIWORD(wp) == CBN_SELCHANGE)
+                EnableWindow(GetDlgItem(h, IDS_DAY), SendDlgItemMessageW(h, IDS_FREQ, CB_GETCURSEL, 0, 0) == 1);
+            return 0;
+        case IDS_OK: sched_apply(0); return 0;
+        case IDS_DEL: sched_apply(1); return 0;
+        case IDS_CLOSE: case IDCANCEL: DestroyWindow(h); return 0;
+        }
+        break;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: g_sw_done = 1; return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void open_schedule(void)
+{
+    static int registered;
+    static const wchar_t *days[] = {L"domingo", L"segunda", L"terça", L"quarta", L"quinta", L"sexta", L"sábado"};
+    DiskInfo *d = selected_disk();
+    RECT r, mr;
+    MSG m;
+    wchar_t t[900], wp[MAX_PATH * 2];
+    char *dot;
+    int i;
+    if (g_running) return;
+    if (!d) { msgbox(L"Selecione na lista o disco que será copiado.", MB_ICONINFORMATION); return; }
+    if (!get_path(g_sw_prefix, sizeof(g_sw_prefix))) {
+        msgbox(L"Informe a pasta e o nome das imagens (botão Procurar...), por exemplo E:\\backup\\pc.hdc.", MB_ICONINFORMATION);
+        return;
+    }
+    dot = strrchr(g_sw_prefix, '.');
+    if (dot && dot > strrchr(g_sw_prefix, '\\') && !_stricmp(dot, ".hdc")) *dot = 0;
+    if (d->is_system) strcpy(g_sw_disk, "sistema");
+    else sprintf(g_sw_disk, "%d", d->num);
+    if (!registered) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = sched_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"hdcloneSched";
+        RegisterClassW(&wc);
+        registered = 1;
+    }
+    r.left = 0; r.top = 0; r.right = S(470); r.bottom = S(300);
+    AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
+    GetWindowRect(g_hwnd, &mr);
+    g_sw_done = 0;
+    g_sw = CreateWindowExW(WS_EX_DLGMODALFRAME, L"hdcloneSched", L"Agendar backup automático", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                           mr.left + ((mr.right - mr.left) - (r.right - r.left)) / 2, mr.top + S(120), r.right - r.left,
+                           r.bottom - r.top, g_hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_sw) return;
+    MultiByteToWideChar(CP_ACP, 0, g_sw_prefix, -1, wp, MAX_PATH * 2);
+    swprintf(t, 900, L"Disco %d%ls  →  %ls-AAAA-MM-DD_HHMM.hdc", d->num, d->is_system ? L" (o do Windows)" : L"", wp);
+    sctl(L"STATIC", t, SS_LEFT | SS_PATHELLIPSIS, 12, 10, 446, 18, -1);
+    sctl(L"STATIC", L"Quando:", SS_LEFT, 12, 42, 110, 18, -1);
+    sctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 126, 38, 120, 120, IDS_FREQ);
+    SendDlgItemMessageW(g_sw, IDS_FREQ, CB_ADDSTRING, 0, (LPARAM)L"Todo dia");
+    SendDlgItemMessageW(g_sw, IDS_FREQ, CB_ADDSTRING, 0, (LPARAM)L"Toda semana");
+    SendDlgItemMessageW(g_sw, IDS_FREQ, CB_SETCURSEL, 0, 0);
+    sctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL | WS_DISABLED, 254, 38, 100, 200, IDS_DAY);
+    for (i = 0; i < 7; i++) SendDlgItemMessageW(g_sw, IDS_DAY, CB_ADDSTRING, 0, (LPARAM)days[i]);
+    SendDlgItemMessageW(g_sw, IDS_DAY, CB_SETCURSEL, 5, 0);
+    sctl(L"STATIC", L"às", SS_CENTER, 358, 42, 24, 18, -1);
+    sctl(L"EDIT", L"22:00", ES_CENTER | WS_TABSTOP, 386, 38, 70, 22, IDS_TIME);
+    sctl(L"STATIC", L"Completo novo a cada:", SS_LEFT, 12, 78, 140, 18, -1);
+    sctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 156, 74, 150, 120, IDS_FULL);
+    SendDlgItemMessageW(g_sw, IDS_FULL, CB_ADDSTRING, 0, (LPARAM)L"7 dias");
+    SendDlgItemMessageW(g_sw, IDS_FULL, CB_ADDSTRING, 0, (LPARAM)L"15 dias");
+    SendDlgItemMessageW(g_sw, IDS_FULL, CB_ADDSTRING, 0, (LPARAM)L"30 dias");
+    SendDlgItemMessageW(g_sw, IDS_FULL, CB_ADDSTRING, 0, (LPARAM)L"60 dias");
+    SendDlgItemMessageW(g_sw, IDS_FULL, CB_SETCURSEL, 2, 0);
+    sctl(L"STATIC", L"(nos outros dias: incremental)", SS_LEFT, 312, 78, 150, 18, -1);
+    sctl(L"STATIC", L"Guardar as últimas:", SS_LEFT, 12, 112, 140, 18, -1);
+    sctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 156, 108, 150, 120, IDS_KEEP);
+    SendDlgItemMessageW(g_sw, IDS_KEEP, CB_ADDSTRING, 0, (LPARAM)L"1 série");
+    SendDlgItemMessageW(g_sw, IDS_KEEP, CB_ADDSTRING, 0, (LPARAM)L"2 séries");
+    SendDlgItemMessageW(g_sw, IDS_KEEP, CB_ADDSTRING, 0, (LPARAM)L"3 séries");
+    SendDlgItemMessageW(g_sw, IDS_KEEP, CB_ADDSTRING, 0, (LPARAM)L"5 séries");
+    SendDlgItemMessageW(g_sw, IDS_KEEP, CB_SETCURSEL, 1, 0);
+    sctl(L"STATIC", L"(completa + incrementais; as mais antigas são apagadas)", SS_LEFT, 312, 104, 150, 34, -1);
+    sctl(L"BUTTON", L"Verificar cada backup ao terminar", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 144, 300, 20, IDS_VERIFY);
+    sctl(L"STATIC",
+         L"Roda mesmo sem ninguém conectado (conta do sistema), com VSS. Usa a compressão e as opções da janela "
+         L"principal. O disco de destino precisa estar ligado no horário; se o PC estiver desligado, o backup "
+         L"fica para o próximo horário.",
+         SS_LEFT, 12, 172, 446, 66, -1);
+    sctl(L"BUTTON", L"Agendar", BS_DEFPUSHBUTTON | WS_TABSTOP, 12, 252, 120, 30, IDS_OK);
+    sctl(L"BUTTON", L"Remover agendamento", BS_PUSHBUTTON | WS_TABSTOP, 140, 252, 170, 30, IDS_DEL);
+    sctl(L"BUTTON", L"Fechar", BS_PUSHBUTTON | WS_TABSTOP, 358, 252, 100, 30, IDS_CLOSE);
+    EnumChildWindows(g_sw, set_font_cb, (LPARAM)g_font);
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(g_sw, SW_SHOW);
+    while (!g_sw_done && GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(g_sw, &m)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    SetForegroundWindow(g_hwnd);
+    g_sw = NULL;
 }
 
 static void start_selftest(void)
@@ -723,7 +1041,7 @@ static void create_controls(void)
     ShowWindow(g_target, SW_HIDE);
     g_imginfo = ctl(L"STATIC", L"", SS_LEFT, 12, 268, 618, 18, ID_IMGINFO);
 
-    ctl(L"BUTTON", L"Opções", BS_GROUPBOX, 10, 290, 620, 178, ID_GRP_OPT);
+    ctl(L"BUTTON", L"Opções", BS_GROUPBOX, 10, 290, 620, 204, ID_GRP_OPT);
     ctl(L"STATIC", L"Compressão:", SS_LEFT, 24, 312, 80, 18, ID_LBL_COMP);
     g_comp = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 104, 308, 180, 140, ID_COMP);
     SendMessageW(g_comp, CB_ADDSTRING, 0, (LPARAM)L"Rápida (arquivo maior)");
@@ -745,18 +1063,27 @@ static void create_controls(void)
     ctl(L"BUTTON", L"Incremental: só o que mudou desde", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 440, 232, 20, ID_INCR);
     g_base = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 258, 438, 322, 22, ID_BASE);
     ctl(L"BUTTON", L"...", BS_PUSHBUTTON | WS_TABSTOP, 586, 437, 34, 24, ID_BASEBR);
-    ctl(L"BUTTON", L"Alinhar partições do Windows XP em 1 MB (recomendado para SSD)", BS_AUTOCHECKBOX | WS_TABSTOP,
-        24, 440, 596, 20, ID_ALIGN);
+    ctl(L"BUTTON", L"Alinhar partições do XP em 1 MB (para SSD)", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 440, 300, 20,
+        ID_ALIGN);
     CheckDlgButton(g_hwnd, ID_ALIGN, BST_CHECKED);
+    ctl(L"BUTTON", L"Disco maior: aumentar a última partição", BS_AUTOCHECKBOX | WS_TABSTOP, 336, 440, 284, 20,
+        ID_EXPAND);
+    CheckDlgButton(g_hwnd, ID_EXPAND, BST_CHECKED);
+    ctl(L"BUTTON", L"Agendar backup automático...", BS_PUSHBUTTON | WS_TABSTOP, 24, 465, 260, 24, ID_SCHED);
+    ctl(L"STATIC", L"Restaurar:", SS_LEFT, 24, 470, 76, 18, ID_LBL_PART);
+    g_part = ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 104, 466, 516, 200, ID_PART);
+    SendMessageW(g_part, CB_ADDSTRING, 0, (LPARAM)L"Disco inteiro (todas as partições)");
+    SendMessageW(g_part, CB_SETCURSEL, 0, 0);
+    ctl(L"BUTTON", L"Juntar incrementais numa imagem completa...", BS_PUSHBUTTON | WS_TABSTOP, 24, 465, 330, 24, ID_MERGE);
     CheckDlgButton(g_hwnd, ID_KEEPSYS, BST_CHECKED);
     CheckDlgButton(g_hwnd, ID_VSS, BST_CHECKED);
 
-    ctl(L"BUTTON", L"Iniciar backup", BS_DEFPUSHBUTTON | WS_TABSTOP, 10, 478, 160, 30, ID_START);
-    ctl(L"BUTTON", L"Cancelar", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, 180, 478, 100, 30, ID_CANCEL);
-    g_status = ctl(L"STATIC", L"Pronto.", SS_LEFT | SS_ENDELLIPSIS, 292, 485, 338, 20, ID_STATUS);
-    g_prog = ctl(PROGRESS_CLASSW, L"", PBS_SMOOTH, 10, 516, 620, 20, ID_PROGRESS);
+    ctl(L"BUTTON", L"Iniciar backup", BS_DEFPUSHBUTTON | WS_TABSTOP, 10, 504, 160, 30, ID_START);
+    ctl(L"BUTTON", L"Cancelar", BS_PUSHBUTTON | WS_TABSTOP | WS_DISABLED, 180, 504, 100, 30, ID_CANCEL);
+    g_status = ctl(L"STATIC", L"Pronto.", SS_LEFT | SS_ENDELLIPSIS, 292, 511, 338, 20, ID_STATUS);
+    g_prog = ctl(PROGRESS_CLASSW, L"", PBS_SMOOTH, 10, 542, 620, 20, ID_PROGRESS);
     SendMessageW(g_prog, PBM_SETRANGE32, 0, 1000);
-    g_log = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 10, 544, 620, 150, ID_LOG);
+    g_log = ctl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 10, 570, 620, 150, ID_LOG);
     SendMessageW(g_log, EM_SETLIMITTEXT, 4 * 1024 * 1024, 0);
 
     /* As molduras (group box) foram criadas antes do que fica dentro delas e por isso
@@ -787,6 +1114,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case ID_REFRESH: refresh_disks(); break;
         case ID_BROWSE: browse(); break;
         case ID_BASEBR: browse_base(); break;
+        case ID_SCHED: open_schedule(); break;
+        case ID_MERGE: start_merge(); break;
         case ID_INCR:
             set_mode(g_mode);
             if (IsDlgButtonChecked(g_hwnd, ID_INCR) == BST_CHECKED && GetWindowTextLengthW(g_base) == 0) browse_base();
@@ -854,11 +1183,19 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_close_after) DestroyWindow(h);
             return 0;
         }
-        if (ok && (mode == MODE_CLONE || (mode == MODE_RESTORE && (g_job.o.hwfix || g_aligned)))) {
+        if (ok && mode == MODE_MERGE) {
+            SendMessageW(g_prog, PBM_SETPOS, 1000, 0);
+            SetWindowTextW(g_status, L"Concluído com sucesso.");
+            if (!g_close_after)
+                msgbox(g_job.delete_old ? L"Imagem completa criada e conferida.\n\nA série antiga foi apagada."
+                                        : L"Imagem completa criada e conferida.\n\nEla não depende das imagens antigas; "
+                                          L"a lista delas está no registro abaixo, se quiser apagá-las.",
+                       MB_ICONINFORMATION);
+        } else if (ok && (mode == MODE_CLONE || (mode == MODE_RESTORE && (g_job.o.hwfix || g_aligned || g_expanded)))) {
             wchar_t t[1200];
             SendMessageW(g_prog, PBM_SETPOS, 1000, 0);
             SetWindowTextW(g_status, L"Concluído com sucesso.");
-            swprintf(t, 1200, L"%ls concluído com sucesso!%ls%ls%ls%ls%ls%ls",
+            swprintf(t, 1200, L"%ls concluído com sucesso!%ls%ls%ls%ls%ls%ls%ls",
                      mode == MODE_CLONE ? L"Clone" : L"Restauração",
                      mode == MODE_CLONE && g_vss_used ? L"\n\nCópia consistente feita com VSS." : L"",
                      g_job.o.verify ? L"\n\nO disco de destino foi lido de volta e conferido." : L"",
@@ -869,6 +1206,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                      g_aligned ? L"\n\nAs partições do Windows XP foram alinhadas em 1 MB (melhor desempenho no "
                                  L"SSD). No primeiro boot o Windows faz uma verificação de disco: deixe terminar."
                                : L"",
+                     g_expanded ? L"\n\nO disco de destino é maior: a última partição foi aumentada para usar o disco "
+                                  L"todo. No primeiro boot o Windows faz uma verificação de disco: deixe terminar."
+                                : L"",
                      mode == MODE_CLONE ? L"\n\nIMPORTANTE: antes de dar boot pelo disco novo, desligue o PC e "
                                           L"remova (ou desconecte) o disco antigo. Com os dois ligados, o Windows "
                                           L"pode confundir os discos, que são idênticos." : L"");
@@ -1582,7 +1922,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     wc.lpszClassName = L"hdcloneGui";
     RegisterClassW(&wc);
 
-    r.left = 0; r.top = 0; r.right = S(640); r.bottom = S(704);
+    r.left = 0; r.top = 0; r.right = S(640); r.bottom = S(730);
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     CreateWindowW(L"hdcloneGui", APP_TITLE, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                   CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);

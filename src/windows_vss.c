@@ -9,6 +9,9 @@
 static HANDLE g_locks[MAX_LOCKS];
 static int g_nlocks;
 
+static u64 g_lock_only_off; /* != 0: bloquear so o volume que comeca nesta posicao */
+static u64 g_vol_off;       /* posicao do ultimo volume consultado */
+
 static int volume_disk(HANDLE h, DWORD *disk)
 {
     u8 buf[2048];
@@ -18,6 +21,7 @@ static int volume_disk(HANDLE h, DWORD *disk)
         return -1;
     if (e->NumberOfDiskExtents < 1) return -1;
     *disk = e->Extents[0].DiskNumber;
+    g_vol_off = (u64)e->Extents[0].StartingOffset.QuadPart;
     return 0;
 }
 
@@ -45,7 +49,7 @@ static int lock_disk_volumes(int disknum, int dismount)
         h = CreateFileA(vol, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_EXISTING, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) continue;
-        if (volume_disk(h, &disk) == 0 && (int)disk == disknum) {
+        if (volume_disk(h, &disk) == 0 && (int)disk == disknum && (!g_lock_only_off || g_vol_off == g_lock_only_off)) {
             if (DeviceIoControl(h, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &br, NULL)) {
                 if (dismount) DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &br, NULL);
                 printf("  Volume %s bloqueado%s\n", paths[0] ? paths : "(sem letra)",
@@ -478,6 +482,7 @@ static void cmd_list(void)
     printf("\n");
 }
 #else
+static u64 g_lock_only_off, g_vol_off __attribute__((unused));
 static int lock_disk_volumes(int disknum, int dismount) { (void)disknum; (void)dismount; return 0; }
 static void unlock_all(void) {}
 static int path_disk(const char *p) { (void)p; return -1; }

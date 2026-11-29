@@ -739,6 +739,18 @@ static void st_more(void)
             o = st_opts();
             cmd_restore(st_path("inc.hdc"), st_path("r6.img"), &o);
             ST_CHECK(st_same_files(st_path("d2.img"), st_path("r6.img")), "restauracao do incremental identica byte a byte");
+            {   /* juntar a cadeia numa imagem completa e restaurar */
+                char incp[800], fullp[800];
+                snprintf(incp, sizeof(incp), "%s", st_path("inc.hdc"));
+                snprintf(fullp, sizeof(fullp), "%s", st_path("junta.hdc"));
+                o = st_opts();
+                cmd_merge(incp, fullp, &o, 0);
+                remove(st_path("r7.img"));
+                o = st_opts();
+                cmd_restore(fullp, st_path("r7.img"), &o);
+                ST_CHECK(st_same_files(st_path("d2.img"), st_path("r7.img")),
+                         "juntar incrementais numa imagem completa: restauracao identica");
+            }
         }
     }
     /* formato compativel (zlib) */

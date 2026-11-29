@@ -55,6 +55,9 @@ check "clone: arquivos intactos" bash -c "ext c.img rp2.img 309248 $((614400-309
 head -c $((290*1048576)) /dev/zero > m.img; $HD restore x.hdc m.img -y --align > om.txt 2>&1
 check "disco menor + alinhar: logica reduzida e alinhada" bash -c "grep -q 'sera reduzida' om.txt && [ \"\$(sfdisk -d m.img 2>/dev/null | grep -o 'start= *[0-9]*' | tr -d ' ' | cut -d= -f2 | tr '\n' ' ')\" = '2048 307200 309248 ' ]"
 check "disco menor + alinhar: arquivos intactos" bash -c "ext m.img rp2.img 309248 $((290*2048-309248)); ntfsfix -d rp2.img >/dev/null 2>&1; ntfscat rp2.img d.bin | cmp - d.bin"
+head -c 400M /dev/zero > g4.img; $HD restore x.hdc g4.img -y --align > og4.txt 2>&1
+check "disco maior + alinhar: logica realinhada e aumentada ate o fim" bash -c "grep -q 'aumentada' og4.txt && [ \"\$(sfdisk -d g4.img 2>/dev/null | grep -o 'size= *[0-9]*' | tr -d ' ' | cut -d= -f2 | tr '\n' ' ')\" = '305152 512000 509952 ' ]"
+check "disco maior + alinhar: NTFS da logica integro, arquivos intactos" bash -c "ext g4.img rp2.img 309248 509952; ntfsfix -d rp2.img >/dev/null 2>&1 && ntfscat rp2.img d.bin | cmp - d.bin"
 mkxp v.img bcd; $HD backup v.img v.hdc -s 0 >/dev/null 2>&1
 check "Vista+ (BCD no disco): nao realinha" bash -c "rm -f rv.img; $HD restore v.hdc rv.img -y --align 2>&1 | grep -q 'Nao serao realinhadas' && [ \"\$(sfdisk -d rv.img 2>/dev/null | grep -o 'start= *[0-9]*' | tr -d ' ' | cut -d= -f2 | tr '\n' ' ')\" = '63 307200 307263 ' ]"
 finish

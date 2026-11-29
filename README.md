@@ -41,7 +41,8 @@ se o hdclone funciona direito **neste** computador, **sem alterar nenhum disco**
    (veja abaixo), sem excluir nada;
 5. a 7. num **disco virtual** (arquivo temporário com FAT32 gerado pelo próprio teste):
    backup, verificação, restauração (inclusive em disco menor), recuperar arquivos, busca,
-   clone, setor a setor, backup incremental, formato compatível, backup interrompido e
+   clone, setor a setor, backup incremental, juntar incrementais, formato compatível,
+   backup interrompido e
    imagem corrompida,
    tudo conferido byte a byte;
 8. velocidade de compressão.
@@ -130,6 +131,70 @@ hdclone backup 0 E:\backup\pc-2026-11-29.hdc --base E:\backup\pc-2026-11-28.hdc
 - Não funciona com o formato "Compatível com versões antigas".
 - Dica: de tempos em tempos faça um completo novo, para a cadeia não ficar longa
   (se uma imagem antiga estragar, as seguintes dependem dela).
+
+## Backup automático agendado
+
+Botão **"Agendar backup automático..."** (modo Backup): escolha o disco, a pasta e o
+nome das imagens (ex.: `E:\backup\pc.hdc`), e na janela que abre:
+
+- **quando**: todo dia ou toda semana (dia), e a hora;
+- **completo novo a cada** 7, 15, 30 ou 60 dias. Nos outros dias o backup é
+  **incremental** (só o que mudou);
+- **guardar as últimas** 1, 2, 3 ou 5 séries (completo + incrementais). As mais
+  antigas são apagadas sozinhas, depois que o backup do dia termina bem.
+
+Usa o Agendador de Tarefas do Windows (XP em diante). Roda pela conta do sistema,
+mesmo sem ninguém conectado, com VSS. As imagens se chamam
+`pc-AAAA-MM-DD_HHMM.hdc`, e o histórico fica em `hdclone-auto.log` na mesma pasta.
+Um backup interrompido (PC desligado no meio) é apagado na vez seguinte. O disco de
+destino precisa estar ligado no horário. O disco do Windows é guardado como "sistema",
+para não depender do número do disco, que pode mudar.
+
+```
+hdclone schedule sistema E:\backup\pc --at 22:00 [--weekly sab] [--full-every 30] [--keep 2]
+hdclone schedule sistema E:\backup\pc --remove
+hdclone auto sistema E:\backup\pc      (o que a tarefa executa: faz o backup da vez)
+```
+
+## Juntar incrementais
+
+Modo **Verificar imagem** → **"Juntar incrementais numa imagem completa..."** (ou
+`hdclone merge ultima.hdc nova.hdc [--delete-old]`). Cria uma imagem completa igual à
+última da série, **sem ler o disco de novo**: os blocos já comprimidos são copiados das
+imagens da cadeia, cada um conferido pelo CRC, e a imagem nova é verificada no fim. Ela
+não depende das antigas, que podem ser apagadas (a interface pergunta; com
+`--delete-old` só apaga depois de conferir). A imagem nova também serve de base para
+novos incrementais.
+
+## Disco maior: usar o disco todo
+
+Ao restaurar ou clonar para um disco **maior**, a última partição (NTFS) é aumentada
+até o fim do disco (opção "Disco maior: aumentar a última partição", marcada por
+padrão; `--no-expand` desliga). No primeiro boot o Windows faz uma verificação de
+disco: deixe terminar.
+
+- Windows 10/11 em GPT com a **partição de recuperação** depois do C:: ela é movida
+  para o fim do disco e o C: cresce no lugar. Se depois o Windows disser que a
+  recuperação (WinRE) está desativada, rode como Administrador `reagentc /disable` e
+  depois `reagentc /enable`.
+- Disco MBR com partição de recuperação no fim, ou última partição que não é NTFS: o
+  espaço extra fica não alocado (como antes).
+- Em disco MBR o limite é 2 TB.
+
+## Restaurar só uma partição
+
+No modo **Restaurar**, a lista **"Restaurar:"** mostra "Disco inteiro" e cada partição
+da imagem (ex.: "Só a partição 2: NTFS 100 GB"). Com uma partição escolhida, só ela é
+gravada, por cima da partição que está **na mesma posição** do disco de destino; o
+resto do disco (as outras partições e a tabela) não é tocado. Se a partição de destino
+for maior, o NTFS é aumentado até o tamanho dela.
+
+- Serve, por exemplo, para voltar só o D: (dados) com o Windows ligado. Só o volume de
+  destino é desmontado.
+- A partição do Windows em uso não pode ser restaurada assim (use um pendrive WinPE),
+  nem a partição onde está a própria imagem.
+- Linha de comando: `hdclone info imagem.hdc` lista as partições;
+  `hdclone restore imagem.hdc 1 --part 2`.
 
 ## Passar para SSD (clone ou restauração)
 
@@ -328,6 +393,9 @@ hdclone verify E:\backup\pc.hdc       confere a imagem (recomendado antes de res
 hdclone restore E:\backup\pc.hdc 2    imagem -> disco 2 (APAGA o disco 2)
 hdclone clone 1 2 --verify             disco 1 -> disco 2 direto (APAGA o disco 2)
 hdclone hwfix 2                        prepara o Windows do disco 2 para outro PC
+hdclone restore E:\backup\pc.hdc 1 --part 2   só a partição 2 da imagem
+hdclone merge E:\backup\pc-3.hdc E:\backup\pc-completa.hdc   junta incrementais
+hdclone schedule sistema E:\backup\pc --at 22:00            backup automático
 hdclone nobackup 0                     mede a lista "não fazer backup" do Windows (só leitura)
 hdclone info E:\backup\pc.hdc
 ```
@@ -336,7 +404,7 @@ Dar dois cliques no `hdclone.exe` abre um **menu interativo**.
 
 Opções: `-c N` (compressão zstd 1–19, padrão 3), `--compat` (formato antigo zlib), `-s MB` (tamanho das partes, `-s 0` = arquivo
 único), `--raw` (copia tudo, inclusive espaço livre), `-y` (sem confirmação),
-`--zero-free` (zera o espaço livre no destino), `--no-vss`, `--keep-sys`, `--verify`, `--hwfix`, `--resume`, `--skip-restore-points`, `--rescue-all`, `--force`, `--base IMG` (incremental).
+`--zero-free` (zera o espaço livre no destino), `--no-vss`, `--keep-sys`, `--verify`, `--hwfix`, `--resume`, `--skip-restore-points`, `--rescue-all`, `--force`, `--base IMG` (incremental), `--part N`, `--no-expand`, `--align`/`--no-align`.
 
 ## Importante
 

@@ -58,6 +58,7 @@
 #include <sys/vfs.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <dirent.h>
 #ifdef __linux__
 #include <linux/fs.h>
 #endif

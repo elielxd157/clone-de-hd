@@ -382,7 +382,7 @@ static int rs_consume(Pipe *p, Slot *sl)
     RsCtx *c = p->ctx;
     u64 off = sl->idx * CHUNK_SIZE;
     if (c->d && sl->out && off < c->limit &&
-        (c->al && c->al->n ? al_write(c->d, c->al, sl->out, sl->len, off, c->limit)
+        (c->al && (c->al->n || c->al->win_hi) ? al_write(c->d, c->al, sl->out, sl->len, off, c->limit)
                            : dev_pwrite(c->d, sl->out, off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len, off)) != 0) {
         char msg[200];
         snprintf(msg, sizeof(msg), "falha de escrita no disco de destino na posicao %llu MB",
@@ -438,6 +438,8 @@ static void process_image(const char *path, Dev *d, Opts *o, Hdr *h, Img *m, u64
                (unsigned long long)le64(ftr + 32));
 }
 
+static void print_image_parts(const char *path);
+
 #ifdef HDCLONE_GUI
 __attribute__((unused))
 #endif
@@ -450,6 +452,7 @@ static void cmd_info(const char *path)
     printf("\nImagem: %s\n", path);
     print_header(&h);
     img_close_part(&m);
+    print_image_parts(path);
 }
 
 static void cmd_verify(const char *path)
@@ -468,6 +471,157 @@ static void cmd_verify(const char *path)
     printf("\n\nImagem OK: todos os blocos conferem (CRC32).\n");
 }
 
+static const char *fs_name_at(Dev *d, u64 off)
+{
+    u8 b[512];
+    if (dev_read_any(d, off, 512, b) != 0) return "?";
+    if (!memcmp(b + 3, "NTFS    ", 8)) return "NTFS";
+    if (!memcmp(b + 82, "FAT32   ", 8)) return "FAT32";
+    if (!memcmp(b + 3, "EXFAT   ", 8)) return "exFAT";
+    if (!memcmp(b + 3, "-FVE-FS-", 8)) return "BitLocker";
+    return "outro";
+}
+
+/* lista as particoes da imagem (numeradas como em --part) */
+static void print_image_parts(const char *path)
+{
+    Dev v;
+    PTable *t = malloc(sizeof(PTable));
+    int i;
+    char s[32];
+    if (!t) return;
+    imgsrc_open(path);
+    memset(&v, 0, sizeof(v));
+    v.src = &g_is;
+    v.size = g_is.h.size;
+    v.sector = g_is.h.sector;
+    v.disknum = -1;
+    if (list_parts(&v, t) == 0) {
+        printf("\n  Particoes (para restaurar so uma: --part N):\n");
+        for (i = 0; i < t->n; i++) {
+            fmt_size(t->p[i].len, s);
+            printf("    %d  %-9s %10s  em %llu MB\n", i + 1, fs_name_at(&v, t->p[i].start), s,
+                   (unsigned long long)(t->p[i].start >> 20));
+        }
+    }
+    imgsrc_close();
+    free(t);
+}
+
+/* restaura so a particao o->part da imagem, por cima da particao que esta na mesma
+   posicao no disco de destino (o resto do disco nao e tocado) */
+static void cmd_restore_part(const char *path, const char *dst, Opts *o)
+{
+    Img m;
+    Hdr h;
+    Dev d, v;
+    PTable *ti = malloc(sizeof(PTable)), *td = malloc(sizeof(PTable));
+    PEnt P, *q = NULL;
+    static Align al;
+    int i;
+    const char *fsn;
+    char s1[32], s2[32], msg[900];
+    if (!ti || !td) die("memoria insuficiente");
+    if (img_open(&m, path, 0, 0) != 0) die("nao foi possivel abrir a imagem");
+    read_header(&m, &h);
+    printf("\nImagem: %s\n", path);
+    print_header(&h);
+    if (dev_open(&d, dst, 1) != 0) die("nao foi possivel abrir o disco de destino (execute como Administrador)");
+    if (d.is_device && d.sector != h.sector) die("o disco de destino tem outro tamanho de setor; restaure o disco inteiro");
+    imgsrc_open(path);
+    memset(&v, 0, sizeof(v));
+    v.src = &g_is;
+    v.size = h.size;
+    v.sector = h.sector;
+    v.disknum = -1;
+    if (list_parts(&v, ti) != 0) die("a imagem nao tem tabela de particoes reconhecida");
+    if (o->part > ti->n) {
+        snprintf(msg, sizeof(msg), "a imagem tem %d particao(oes); veja a lista com: hdclone info <imagem>", ti->n);
+        die(msg);
+    }
+    P = ti->p[o->part - 1];
+    fsn = fs_name_at(&v, P.start);
+    imgsrc_close();
+    fmt_size(P.len, s1);
+    printf("\nParticao %d da imagem: %s, %s, em %llu MB\n", o->part, fsn, s1, (unsigned long long)(P.start >> 20));
+    printf("Destino: %s\n", d.name);
+    if (list_parts(&d, td) != 0) die("o disco de destino nao tem tabela de particoes; restaure o disco inteiro");
+    for (i = 0; i < td->n; i++)
+        if (td->p[i].start == P.start) q = &td->p[i];
+    if (!q) {
+        snprintf(msg, sizeof(msg), "o disco de destino nao tem uma particao comecando em %llu MB (a mesma posicao "
+                 "da imagem). Para restaurar uma particao so, o disco precisa ter a mesma divisao; senao, "
+                 "restaure o disco inteiro.", (unsigned long long)(P.start >> 20));
+        die(msg);
+    }
+    if (q->len < P.len) {
+        fmt_size(q->len, s2);
+        snprintf(msg, sizeof(msg), "a particao de destino (%s) e menor que a da imagem (%s); restaure o disco inteiro",
+                 s2, s1);
+        die(msg);
+    }
+#ifdef _WIN32
+    if (d.disknum >= 0) {
+        int sd = system_disk();
+        if (sd == d.disknum && g_vol_off == P.start)
+            die("essa e a particao do Windows que esta em uso; para restaura-la, inicie o PC por um pendrive "
+                "WinPE / Hiren's BootCD PE");
+        if (path_disk(path) == d.disknum && g_vol_off == P.start)
+            die("a imagem esta gravada dentro da propria particao de destino; copie-a para outro lugar antes");
+    }
+#endif
+    if (o->verify) {
+        printf("\nVerificando a imagem antes de gravar (o destino ainda nao foi alterado)...\n");
+        cmd_verify(path);
+    }
+    if (!o->yes) {
+        snprintf(msg, sizeof(msg), "\nATENCAO: a particao em %llu MB de %s sera APAGADA e substituida pela da "
+                 "imagem (o resto do disco nao e alterado)!", (unsigned long long)(P.start >> 20), d.name);
+        if (!confirm(msg)) die("Cancelado.");
+    }
+    if (d.disknum >= 0) {
+        int fails;
+        printf("\nDesmontando o volume de destino...\n");
+        g_lock_only_off = P.start;
+        fails = lock_disk_volumes(d.disknum, 1);
+        g_lock_only_off = 0;
+        if (fails > 0 && !o->force) die("o volume de destino esta em uso (feche programas/janelas ou use --force)");
+    }
+    memset(&al, 0, sizeof(al));
+    al.win_lo = P.start;
+    al.win_hi = P.start + P.len;
+    printf("\nRestaurando a particao...\n");
+    process_image(path, &d, o, &h, &m, d.size ? d.size : h.size, &al);
+    img_close_part(&m);
+    printf("\n\nFinalizando...\n");
+    if (q->len > P.len && !strcmp(fsn, "NTFS") && !o->no_expand) {
+        char why[200];
+        if (ntfs_grow(&d, P.start, q->len, why) == 0) {
+            fmt_size(q->len, s2);
+            printf("  NTFS aumentado para %s (o tamanho da particao de destino).\n", s2);
+        } else {
+            printf("  AVISO: o NTFS ficou com o tamanho da imagem (%s).\n", why);
+        }
+    }
+    if (o->hwfix) {
+        printf("\nPreparando o Windows para funcionar em outro hardware...\n");
+        hwfix_disk(&d);
+    }
+#ifdef _WIN32
+    if (d.is_device) {
+        DWORD br;
+        FlushFileBuffers(d.h);
+        DeviceIoControl(d.h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &br, NULL);
+    }
+#endif
+    unlock_all();
+    dev_close(&d);
+    free(ti);
+    free(td);
+    g_shrunk = 0;
+    printf("Restauracao da particao concluida!\n");
+}
+
 static void cmd_restore(const char *path, const char *dst, Opts *o)
 {
     Img m;
@@ -475,10 +629,12 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     Dev d;
     Plan *pl = NULL;
     static Align al;
+    static Expand ex;
     u64 T;
     int align;
     char s1[32], s2[32], msg[800];
 
+    if (o->part) { cmd_restore_part(path, dst, o); return; }
     if (img_open(&m, path, 0, 0) != 0) die("nao foi possivel abrir a imagem");
     read_header(&m, &h);
     printf("\nImagem: %s\n", path);
@@ -491,13 +647,14 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     fmt_size(d.size, s2);
     printf("\nDestino: %s (%s)\n", d.name, s2);
 
-    /* tamanho efetivo do destino. Arquivo: cresce ate o tamanho original, a menos
-       que ja exista com tamanho menor (simula um disco menor) */
+    /* tamanho efetivo do destino. Arquivo novo: o tamanho original; arquivo que ja existe
+       faz o papel de um disco daquele tamanho (menor ou maior) */
     T = d.size;
-    if (!d.is_device && (d.size == 0 || d.size >= h.size)) T = h.size;
+    if (!d.is_device && d.size == 0) T = h.size;
     memset(&al, 0, sizeof(al));
+    memset(&ex, 0, sizeof(ex));
     align = want_align(o, &d) && d.sector == 512;
-    if (T < h.size || align) {
+    if (T < h.size || align || (T > h.size && !o->no_expand)) {
         Dev v;
         static Plan plan;
         if (T < h.size) printf("\nDestino menor que o original (%s < %s). Analisando a imagem...\n", s2, s1);
@@ -512,6 +669,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
             pl = &plan;
         }
         if (align) plan_align(&v, pl, &al);
+        if (T > h.size && !o->no_expand) plan_expand(&v, T, &al, &ex);
         imgsrc_close();
     }
     if (d.is_device) {
@@ -554,6 +712,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     printf("\n\nFinalizando...\n");
     apply_align(&d, &al);
     if (pl) apply_shrink(&d, pl);
+    apply_expand(&d, &ex);
     if (d.size != h.size) fix_gpt(&d);
     if (o->hwfix) {
         printf("\nPreparando o Windows para funcionar em outro hardware...\n");
@@ -574,7 +733,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
     if (pl && pl->has_part)
         printf("A particao foi reduzida para caber no disco. No primeiro boot o Windows pode\n"
                "rodar uma verificacao de disco (chkdsk): deixe terminar, e normal.\n");
-    if (d.size > h.size)
+    if (d.size > h.size && !g_expanded)
         printf("Obs.: o disco de destino e maior. O espaco extra ficou nao alocado; use o\n"
                "Gerenciamento de Disco (Estender volume) ou diskpart para aproveita-lo.\n");
 }

@@ -219,12 +219,28 @@ static void apply_align(Dev *d, Align *al)
     int i;
     g_aligned = 0;
     if (!al || !al->n) return;
-    printf("  Realinhando particoes em 1 MB...\n");
+    for (i = 0; i < al->n && al->m[i].move; i++)
+        ;
+    if (i < al->n) printf("  Realinhando particoes em 1 MB...\n");
     z = xalloc(MIB);
     memset(z, 0, MIB);
     for (i = 0; i < al->n; i++) {
         u64 ns = al->m[i].new_start, os = al->m[i].p.start, nl = al->m[i].new_len;
         u8 *e;
+        if (al->m[i].move) { /* GPT: particao de recuperacao levada para o fim do disco */
+            u8 ge[128];
+            u64 at = al->m[i].t_elba * ss + (u64)al->m[i].p.idx * al->m[i].t_esz;
+            if (dev_read_any(d, ns, 512, sec) == 0 && !memcmp(sec + 3, "NTFS    ", 8)) {
+                put64(sec + 0x1C, ns / ss);
+                dev_write_any(d, ns, 512, sec);
+            }
+            if (dev_read_any(d, at, 128, ge) != 0) die("falha ao ler a GPT");
+            put64(ge + 32, ns / ss);
+            put64(ge + 40, (ns + nl) / ss - 1);
+            if (dev_write_any(d, at, 128, ge) != 0) die("falha ao gravar a GPT");
+            printf("  Particao de recuperacao movida para o fim do disco (%llu MB).\n", (unsigned long long)(ns >> 20));
+            continue;
+        }
         /* trecho antigo (antes do novo inicio) fica zerado */
         if (dev_write_any(d, os, ns - os, z) != 0) die("falha ao gravar no destino");
         /* "setores ocultos" no setor de boot = posicao da particao (usado pelo boot do Windows) */
@@ -244,12 +260,15 @@ static void apply_align(Dev *d, Align *al)
         if (dev_write_any(d, al->m[i].p.tbl_off, 512, sec) != 0) die("falha ao gravar a tabela de particoes");
     }
     xfree(z);
+    for (i = 0; i < al->n && al->m[i].move; i++)
+        ;
+    if (i == al->n) { g_aligned = 0; return; } /* so houve mudanca de lugar (GPT) */
     if (dev_read_any(d, 0, 512, mbr) == 0) {
         int n = fix_mounted(d, al, le32(mbr + 0x1B8));
         if (n) printf("    %d letra(s) de unidade atualizada(s) no registro do Windows (MountedDevices).\n", n);
     }
-    g_aligned = al->n;
-    printf("  %d particao(oes) realinhada(s) em 1 MB.\n", al->n);
+    for (i = 0, g_aligned = 0; i < al->n; i++) g_aligned += !al->m[i].move;
+    printf("  %d particao(oes) realinhada(s) em 1 MB.\n", g_aligned);
 }
 
 /* realinhar? 1 = sim. o->align: 1 = sempre, -1 = nunca, 0 = so se o destino for SSD */
@@ -295,4 +314,141 @@ static void ssd_advice(Dev *d, int zero_free)
         fs_close(&fs);
     }
     free(t);
+}
+
+/* ---- disco maior: aumentar a ultima particao ---- */
+
+static int is_ntfs_at(Dev *d, u64 off)
+{
+    u8 b[512];
+    return dev_read_any(d, off, 512, b) == 0 && !memcmp(b + 3, "NTFS    ", 8);
+}
+
+/* particao de recuperacao do Windows? (tipo WinRE na GPT, 0x27 no MBR, ou pequena logo
+   depois de um NTFS bem maior) */
+static int is_recovery(Dev *d, PTable *t, PEnt *pe, PEnt *prev)
+{
+    static const u8 winre[16] = {0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D,
+                                 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC};
+    if (t->gpt) {
+        u8 e[128];
+        if (dev_read_any(d, t->gpt_elba * d->sector + (u64)pe->idx * t->gpt_esz, 128, e) == 0 && !memcmp(e, winre, 16))
+            return 1;
+    } else if (pe->type == 0x27) {
+        return 1;
+    }
+    return pe->len < 2048 * MIB && prev && prev->len > pe->len * 4 && is_ntfs_at(d, prev->start);
+}
+
+/* T = tamanho do destino. Se a ultima particao for pequena (recuperacao do Windows 10/11)
+   num disco GPT, ela vai para o fim do disco e a anterior (o C:) e que cresce. */
+static void plan_expand(Dev *src, u64 T, Align *al, Expand *ex)
+{
+    u64 ss = src->sector, lim, new_end, start, lend = 0, send = 0;
+    int i, li = -1, si = -1;
+    char s1[32], s2[32];
+    memset(ex, 0, sizeof(*ex));
+    if (T <= src->size || list_parts(src, &ex->t) != 0 || !ex->t.n) return;
+    for (i = 0; i < ex->t.n; i++) {
+        u64 e = ex->t.p[i].start + ex->t.p[i].len;
+        if (e > lend) { send = lend; si = li; lend = e; li = i; }
+        else if (e > send) { send = e; si = i; }
+    }
+    lim = ex->t.gpt ? T - 33 * ss : T;
+    if (!ex->t.gpt && lim > 0xFFFFFFFFull * ss) lim = 0xFFFFFFFFull * ss; /* MBR: no maximo 2 TB */
+    new_end = lim / MIB * MIB;
+    if (new_end < lend + 16 * MIB) return;
+    printf("\nO disco de destino e maior que o original.\n");
+    if (is_recovery(src, &ex->t, &ex->t.p[li], si >= 0 ? &ex->t.p[si] : NULL)) {
+        PEnt *pv = si >= 0 ? &ex->t.p[si] : NULL;
+        if (ex->t.gpt && pv && al->n < AL_MAX && is_ntfs_at(src, pv->start) && pv->len > ex->t.p[li].len) {
+            u64 mv = (new_end - ex->t.p[li].len) / MIB * MIB;
+            al->m[al->n].p = ex->t.p[li];
+            al->m[al->n].new_start = mv;
+            al->m[al->n].new_len = ex->t.p[li].len;
+            al->m[al->n].old_end = ex->t.p[li].start + ex->t.p[li].len;
+            al->m[al->n].move = 1;
+            al->m[al->n].t_elba = ex->t.gpt_elba;
+            al->m[al->n].t_esz = ex->t.gpt_esz;
+            al->n++;
+            ex->grow = 1;
+            ex->moved = 1;
+            ex->p = *pv;
+            ex->new_len = mv - pv->start;
+            fmt_size(pv->len, s1);
+            fmt_size(ex->new_len, s2);
+            printf("  A particao de recuperacao (%llu MB) vai para o fim do disco e a particao em %llu MB\n"
+                   "  (NTFS) sera aumentada de %s para %s.\n", (unsigned long long)(ex->t.p[li].len >> 20),
+                   (unsigned long long)(pv->start >> 20), s1, s2);
+            return;
+        }
+        printf("  A ultima particao e de recuperacao do Windows e nao e movida (%s).\n"
+               "  O espaco extra fica nao alocado. Use o Gerenciamento de Disco se precisar.\n",
+               ex->t.gpt ? "a particao antes dela nao e NTFS" : "disco MBR");
+        return;
+    }
+    if (!is_ntfs_at(src, ex->t.p[li].start)) {
+        printf("  A ultima particao nao e NTFS: o espaco extra fica nao alocado.\n");
+        return;
+    }
+    start = ex->t.p[li].start;
+    for (i = 0; i < al->n; i++) /* ja realinhada: comeca na posicao nova */
+        if (!al->m[i].move && al->m[i].p.start == start) start = al->m[i].new_start;
+    ex->grow = 1;
+    ex->p = ex->t.p[li];
+    ex->p.start = start;
+    ex->new_len = new_end - start;
+    if (ex->p.logical) { ex->ext = 1; ex->ext_new_len = new_end - ex->t.ext_start; }
+    fmt_size(ex->t.p[li].len, s1);
+    fmt_size(ex->new_len, s2);
+    printf("  A ultima particao (NTFS, em %llu MB) sera aumentada de %s para %s.\n",
+           (unsigned long long)(ex->p.start >> 20), s1, s2);
+}
+
+static void apply_expand(Dev *d, Expand *ex)
+{
+    u64 ss = d->sector;
+    u8 sec[512];
+    char why[200], s1[32];
+    g_expanded = 0;
+    if (!ex || !ex->grow) return;
+    if (ntfs_grow(d, ex->p.start, ex->new_len, why) != 0) {
+        printf("  AVISO: a particao nao foi aumentada (%s). O espaco extra ficou nao alocado.\n", why);
+        return;
+    }
+    if (ex->t.gpt) {
+        u64 at = ex->t.gpt_elba * ss + (u64)ex->p.idx * ex->t.gpt_esz;
+        u8 e[128];
+        if (dev_read_any(d, at, 128, e) != 0) die("falha ao ler a GPT");
+        put64(e + 40, (ex->p.start + ex->new_len) / ss - 1);
+        if (dev_write_any(d, at, 128, e) != 0) die("falha ao gravar a GPT"); /* CRCs: fix_gpt */
+    } else {
+        u8 *e;
+        if (dev_read_any(d, ex->p.tbl_off, 512, sec) != 0) die("falha ao ler a tabela de particoes");
+        e = sec + 446 + 16 * ex->p.idx;
+        put32(e + 12, (u32)(ex->new_len / ss));
+        e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+        if (dev_write_any(d, ex->p.tbl_off, 512, sec) != 0) die("falha ao gravar a tabela de particoes");
+        if (ex->p.logical && ex->p.prev_ebr) {
+            if (dev_read_any(d, ex->p.prev_ebr, 512, sec) != 0) die("falha ao ler EBR");
+            e = sec + 462;
+            put32(e + 12, (u32)((ex->p.start + ex->new_len - ex->p.tbl_off) / ss));
+            e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+            if (dev_write_any(d, ex->p.prev_ebr, 512, sec) != 0) die("falha ao gravar EBR");
+        }
+        if (ex->ext) {
+            if (dev_read_any(d, 0, 512, sec) != 0) die("falha ao ler o MBR");
+            e = sec + 446 + 16 * ex->t.ext_idx;
+            put32(e + 12, (u32)(ex->ext_new_len / ss));
+            e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+            if (dev_write_any(d, 0, 512, sec) != 0) die("falha ao gravar o MBR");
+        }
+    }
+    fmt_size(ex->new_len, s1);
+    printf("  Particao em %llu MB aumentada para %s (o Windows faz uma verificacao de disco no\n"
+           "  primeiro boot: deixe terminar).\n", (unsigned long long)(ex->p.start >> 20), s1);
+    if (ex->moved)
+        printf("  Se o Windows avisar que a recuperacao (WinRE) esta desativada, rode como Administrador:\n"
+               "  reagentc /disable  e depois  reagentc /enable\n");
+    g_expanded = 1;
 }

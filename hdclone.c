@@ -20,6 +20,8 @@
 #include "src/hwfix_restore.c"
 #include "src/nobackup.c"
 #include "src/alinhar.c"
+#include "src/juntar.c"
+#include "src/agendar.c"
 #include "src/clone.c"
 #include "src/selftest.c"
 #include "src/main.c"

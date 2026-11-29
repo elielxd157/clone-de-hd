@@ -19,7 +19,13 @@ static void usage(void)
         "  hdclone ls      <img.hdc> [N [pasta]]           lista particoes / pastas da imagem\n"
         "  hdclone extract <img.hdc> N <caminho> <destino> copia arquivo/pasta da imagem\n"
         "  hdclone find    <img.hdc> N <nome> [pasta]      procura arquivos (aceita * e ?)\n"
+        "  hdclone merge   <ultima.hdc> <nova.hdc> [--delete-old]  junta incrementais numa imagem completa\n"
         "  hdclone hwfix   <disco>              prepara o Windows de um disco para outro PC\n"
+        "  hdclone schedule <disco> <pasta\\nome> --at HH:MM [--weekly seg] [--full-every 30] [--keep 2]\n"
+        "                                       agenda backup automatico (completo + incrementais)\n"
+        "  hdclone schedule <disco> <pasta\\nome> --remove     remove o agendamento\n"
+        "  hdclone auto    <disco> <pasta\\nome> [--full-every 30] [--keep 2]\n"
+        "                                       faz o backup da vez (usado pelo agendamento)\n"
         "  hdclone nobackup <disco>             mede a lista \"nao fazer backup\" do Windows (so leitura)\n"
         "  hdclone selftest                     autoteste (nao altera nenhum disco)\n\n"
         "<disco> = numero mostrado em 'list' (ex.: 1) ou caminho de arquivo/dispositivo.\n\n"
@@ -49,6 +55,9 @@ static void usage(void)
         "  -y           nao pedir confirmacao\n"
         "  --zero-free  grava zeros no espaco livre (mais lento, apaga dados antigos)\n"
         "  --hwfix      prepara o Windows para outro hardware (evita tela azul 0x7B)\n"
+        "  --part N     restaura so a particao N da imagem (lista em 'hdclone info'), por cima\n"
+        "               da particao na mesma posicao do disco de destino; o resto nao e tocado\n"
+        "  --no-expand  disco maior: nao aumentar a ultima particao (o padrao e usar o disco todo)\n"
         "  --align      restore/clone: alinha em 1 MB as particoes do XP (inicio no setor 63).\n"
         "               Automatico quando o destino e um SSD; --no-align desliga.\n"
         "  --force      ignora avisos (volumes em uso, setor diferente)\n\n"
@@ -109,7 +118,8 @@ int main(int argc, char **argv)
 {
     Opts o;
     char *pos[6];
-    int np = 0, i;
+    int np = 0, i, delete_old = 0, full_every = 30, keep = 2, sch_remove = 0;
+    const char *at = NULL, *weekly = NULL;
     memset(&o, 0, sizeof(o));
     o.split = 4000ull * 1024 * 1024;
 #ifdef _WIN32
@@ -134,6 +144,9 @@ int main(int argc, char **argv)
             u64 v = 0;
             while (*q >= '0' && *q <= '9') v = v * 10 + (u64)(*q++ - '0');
             o.split = v * 1024 * 1024;
+        } else if (!strcmp(argv[i], "--part") && i + 1 < argc) {
+            o.part = atoi(argv[++i]);
+            if (o.part < 1) die("--part: numero da particao invalido (1, 2, ...)");
         } else if (!strcmp(argv[i], "--base") && i + 1 < argc) {
             o.base = argv[++i];
         } else if (!strcmp(argv[i], "--raw")) o.raw = 1;
@@ -146,7 +159,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--resume")) o.resume = 1;
         else if (!strcmp(argv[i], "--hwfix")) o.hwfix = 1;
         else if (!strcmp(argv[i], "--align")) o.align = 1;
+        else if (!strcmp(argv[i], "--delete-old")) delete_old = 1;
+        else if (!strcmp(argv[i], "--remove")) sch_remove = 1;
+        else if (!strcmp(argv[i], "--at") && i + 1 < argc) at = argv[++i];
+        else if (!strcmp(argv[i], "--weekly") && i + 1 < argc) weekly = argv[++i];
+        else if (!strcmp(argv[i], "--full-every") && i + 1 < argc) full_every = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--keep") && i + 1 < argc) keep = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-align")) o.align = -1;
+        else if (!strcmp(argv[i], "--no-expand")) o.no_expand = 1;
         else if (!strcmp(argv[i], "--no-vss")) o.no_vss = 1;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "/?")) { usage(); return 0; }
         else if (!strcmp(argv[i], "--keep-sys")) o.keep_sys = 1;
@@ -164,6 +184,9 @@ int main(int argc, char **argv)
     else if (np >= 2 && np <= 4 && !strcmp(pos[0], "ls")) cmd_ls(pos[1], np > 2 ? pos[2] : NULL, np > 3 ? pos[3] : NULL);
     else if (np == 5 && !strcmp(pos[0], "extract")) cmd_extract(pos[1], pos[2], pos[3], pos[4]);
     else if (np == 2 && !strcmp(pos[0], "hwfix")) cmd_hwfix(pos[1], &o);
+    else if (np == 3 && !strcmp(pos[0], "merge")) cmd_merge(pos[1], pos[2], &o, delete_old);
+    else if (np == 3 && !strcmp(pos[0], "auto")) cmd_auto(pos[1], pos[2], &o, full_every, keep);
+    else if (np == 3 && !strcmp(pos[0], "schedule")) cmd_schedule(pos[1], pos[2], at, weekly, full_every, keep, sch_remove, &o);
     else if (np == 2 && !strcmp(pos[0], "nobackup")) cmd_nobackup(pos[1]);
     else if (np == 1 && !strcmp(pos[0], "selftest")) { cmd_selftest(); return g_st.fail ? 1 : 0; }
     else if (np == 3 && !strcmp(pos[0], "clone")) cmd_clone(pos[1], pos[2], &o);

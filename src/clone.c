@@ -54,6 +54,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     Plan *pl = NULL;
     static Plan plan;
     static Align al;
+    static Expand ex;
     u64 T, nchunks, i;
     char s1[32], s2[32], msg[1400];
     Pipe pp;
@@ -69,7 +70,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
 #endif
     if (!sd.size) die("nao foi possivel obter o tamanho do disco de origem");
     T = td.size;
-    if (!td.is_device && (td.size == 0 || td.size >= sd.size)) T = sd.size;
+    if (!td.is_device && td.size == 0) T = sd.size;
     fmt_size(sd.size, s1);
     fmt_size(T, s2);
     printf("\nOrigem : %s  (%s, setor %u bytes)\n", sd.name, s1, sd.sector);
@@ -108,6 +109,8 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     }
     memset(&al, 0, sizeof(al));
     if (want_align(o, &td) && td.sector == 512) plan_align(&sd, pl, &al);
+    memset(&ex, 0, sizeof(ex));
+    if (T > sd.size && !o->no_expand) plan_expand(&sd, T, &al, &ex);
     if (!o->yes) {
         snprintf(msg, sizeof(msg), "\nATENCAO: TODO o conteudo de %s sera APAGADO e substituido pela copia de %s!",
                  td.name, sd.name);
@@ -184,6 +187,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     printf("\nFinalizando...\n");
     apply_align(&td, &al);
     if (pl) apply_shrink(&td, pl);
+    apply_expand(&td, &ex);
     if (td.size != sd.size) fix_gpt(&td);
     if (o->hwfix) {
         printf("\nPreparando o Windows para funcionar em outro hardware...\n");
@@ -209,7 +213,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     printf("\nClone concluido!\n");
     if (g_vss_used) printf("Copia consistente feita via VSS.\n");
     if (g_shrunk) printf("A ultima particao foi reduzida para caber no destino (chkdsk no primeiro boot e normal).\n");
-    if (td.size > sd.size) printf("O destino e maior: o espaco extra ficou nao alocado (use Estender volume).\n");
+    if (td.size > sd.size && !g_expanded) printf("O destino e maior: o espaco extra ficou nao alocado (use Estender volume).\n");
     printf("IMPORTANTE: antes de dar boot pelo disco novo, desligue o PC e remova (ou desconecte) o\n"
            "disco antigo. Com os dois ligados, o Windows pode confundir os discos, que sao identicos.\n");
 }

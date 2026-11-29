@@ -389,6 +389,139 @@ static void fat32_shrink(Dev *d, u64 off, u64 new_len)
     printf("  FAT32 reduzida.\n");
 }
 
+/* grava um registro da MFT (e o espelho, se o registro estiver nele) */
+static int ntfs_put_rec(Dev *d, u64 off, const NtfsGeo *g, u32 n, u8 *rec, u8 *orig)
+{
+    u8 *mir = xalloc(g->recsz);
+    int r = 0;
+    ntfs_protect(rec, g->recsz);
+    ntfs_protect(orig, g->recsz);
+    if (dev_write_any(d, off + g->mft_lcn * g->cs + (u64)n * g->recsz, g->recsz, rec) != 0) r = -1;
+    else if (dev_read_any(d, off + g->mirr_lcn * g->cs + (u64)n * g->recsz, g->recsz, mir) == 0 &&
+             memcmp(mir, orig, g->recsz) == 0 &&
+             dev_write_any(d, off + g->mirr_lcn * g->cs + (u64)n * g->recsz, g->recsz, rec) != 0)
+        r = -1;
+    xfree(mir);
+    return r;
+}
+
+/* aumenta o NTFS em "off" para new_len bytes. 0 = ok; -1 = nao foi possivel (nada alterado
+   ou so o mapa de clusters, que ainda descreve o volume antigo) */
+static int ntfs_grow(Dev *d, u64 off, u64 new_len, char *why)
+{
+    u8 *boot = xalloc(4096), *rec = NULL, *orig = NULL, *bm = NULL;
+    NtfsGeo g;
+    u64 new_tot, ncl_old, ncl_new, bm_new, alloc, i, pos, bufsz, need = 0, L = 0;
+    int a, nb, ret = -1, reloc;
+    Run br[1024];
+    strcpy(why, "NTFS nao reconhecido");
+    if (dev_read_any(d, off, 512, boot) != 0 || ntfs_geo(boot, ~0ull, &g) != 0) goto out;
+    if (g.bps > 512 && dev_read_any(d, off, g.bps, boot) != 0) goto out;
+    new_tot = new_len / g.bps - 1; /* ultimo setor: copia do setor de boot */
+    if (new_tot <= g.tot_sec) { ret = 0; goto out; }
+    ncl_old = g.ncl;
+    ncl_new = new_tot * g.bps / g.cs;
+    rec = xalloc(g.recsz);
+    orig = xalloc(g.recsz);
+    strcpy(why, "estrutura do NTFS nao suportada ($Bitmap)");
+    if (ntfs_read_rec(d, off, &g, 6, rec) != 0) goto out;
+    memcpy(orig, rec, g.recsz);
+    a = ntfs_find_attr(rec, g.recsz, 0x80, NULL);
+    if (a < 0 || rec[a + 8] == 0 || (nb = ntfs_runs(rec, (u32)a, br, 1024)) <= 0) goto out;
+    alloc = le64(rec + a + 0x28);
+    bm_new = round_up((ncl_new + 7) / 8, 8);
+    reloc = bm_new > alloc;
+    if (reloc) need = round_up(bm_new, g.cs) / g.cs;
+    bufsz = reloc ? need * g.cs : alloc;
+    if (bufsz < alloc) bufsz = alloc;
+    if (!(bm = calloc(1, (size_t)bufsz))) goto out;
+    for (i = 0, pos = 0; i < (u64)nb && pos < alloc; i++) { /* mapa atual */
+        u64 n = br[i].len * g.cs;
+        if (pos + n > alloc) n = alloc - pos;
+        if (br[i].lcn >= 0 && dev_read_any(d, off + (u64)br[i].lcn * g.cs, n, bm + pos) != 0) goto out;
+        pos += n;
+    }
+    for (i = ncl_old; i < ncl_new; i++) bm[i / 8] &= (u8)~(1 << (i & 7)); /* area nova: livre */
+    for (i = ncl_new; i < bm_new * 8; i++) bm[i / 8] |= (u8)(1 << (i & 7)); /* alem do fim: "usado" */
+    if (reloc) { /* o mapa nao cabe no lugar atual: vai para o inicio da area nova */
+        u8 rl[24];
+        u32 ro = le16(rec + a + 0x20), alen = le32(rec + a + 4), p = 0, lb = 1, ob = 1, k;
+        L = ncl_old;
+        strcpy(why, "pouco espaco a mais para aumentar o NTFS");
+        if (L + need > ncl_new) goto out;
+        for (i = 0; i < (u64)nb; i++) /* clusters do mapa antigo ficam livres */
+            for (pos = 0; br[i].lcn >= 0 && pos < br[i].len; pos++) {
+                u64 c = (u64)br[i].lcn + pos;
+                bm[c / 8] &= (u8)~(1 << (c & 7));
+            }
+        for (i = L; i < L + need; i++) bm[i / 8] |= (u8)(1 << (i & 7));
+        while (lb < 8 && (need >> (8 * lb)) != 0) lb++;
+        while (ob < 8 && (L >> (8 * ob - 1)) != 0) ob++;
+        rl[p++] = (u8)(lb | (ob << 4));
+        for (k = 0; k < lb; k++) rl[p++] = (u8)(need >> (8 * k));
+        for (k = 0; k < ob; k++) rl[p++] = (u8)(L >> (8 * k));
+        rl[p++] = 0;
+        strcpy(why, "estrutura do NTFS nao suportada ($Bitmap sem espaco no registro)");
+        if (ro + p > alen) goto out;
+        if (dev_write_any(d, off + L * g.cs, need * g.cs, bm) != 0) goto out;
+        memset(rec + a + ro, 0, alen - ro);
+        memcpy(rec + a + ro, rl, p);
+        put64(rec + a + 0x10, 0);
+        put64(rec + a + 0x18, need - 1);
+        put64(rec + a + 0x28, need * g.cs);
+    } else {
+        for (i = 0, pos = 0; i < (u64)nb && pos < alloc; i++) {
+            u64 n = br[i].len * g.cs;
+            if (pos + n > alloc) n = alloc - pos;
+            if (br[i].lcn >= 0 && dev_write_any(d, off + (u64)br[i].lcn * g.cs, n, bm + pos) != 0) goto out;
+            pos += n;
+        }
+    }
+    put64(rec + a + 0x30, bm_new);
+    put64(rec + a + 0x38, bm_new);
+    strcpy(why, "falha ao gravar a MFT");
+    if (ntfs_put_rec(d, off, &g, 6, rec, orig) != 0) goto out;
+    { /* $BadClus:$Bad: faixa esparsa do tamanho novo */
+        u32 alen, ro, p, Lb, k;
+        if (ntfs_read_rec(d, off, &g, 8, rec) != 0) goto out;
+        memcpy(orig, rec, g.recsz);
+        a = ntfs_find_attr(rec, g.recsz, 0x80, "$Bad");
+        if (a < 0 || rec[a + 8] == 0) goto out;
+        alen = le32(rec + a + 4);
+        ro = le16(rec + a + 0x20);
+        for (Lb = 1; Lb < 8 && (ncl_new >> (8 * Lb)) != 0; Lb++)
+            ;
+        if (ncl_new >> (8 * Lb - 1) & 1) Lb++;
+        if (ro + 1 + Lb + 1 > alen) goto out;
+        p = a + ro;
+        memset(rec + p, 0, alen - ro);
+        rec[p] = (u8)Lb;
+        for (k = 0; k < Lb; k++) rec[p + 1 + k] = (u8)(ncl_new >> (8 * k));
+        put64(rec + a + 0x18, ncl_new - 1);
+        put64(rec + a + 0x28, ncl_new * g.cs);
+        put64(rec + a + 0x30, ncl_new * g.cs);
+        if (ntfs_put_rec(d, off, &g, 8, rec, orig) != 0) goto out;
+    }
+    if (ntfs_read_rec(d, off, &g, 3, rec) == 0) { /* $Volume "sujo": chkdsk no primeiro boot */
+        memcpy(orig, rec, g.recsz);
+        a = ntfs_find_attr(rec, g.recsz, 0x70, NULL);
+        if (a >= 0 && rec[a + 8] == 0) {
+            rec[a + le16(rec + a + 0x14) + 0x0A] |= 0x01;
+            ntfs_put_rec(d, off, &g, 3, rec, orig);
+        }
+    }
+    put64(boot + 0x28, new_tot);
+    strcpy(why, "falha ao gravar o setor de boot");
+    if (dev_write_any(d, off, g.bps, boot) != 0 || dev_write_any(d, off + new_tot * g.bps, g.bps, boot) != 0) goto out;
+    ret = 0;
+out:
+    free(bm);
+    xfree(boot);
+    xfree(rec);
+    xfree(orig);
+    return ret;
+}
+
 /* altera sistema de arquivos e tabela de particoes no destino ja restaurado */
 static void apply_shrink(Dev *d, Plan *pl)
 {
@@ -455,7 +588,11 @@ typedef struct {
         int fs;          /* 1 = NTFS, 2 = FAT32 */
         u64 new_start, new_len, old_end;
         int by_shrink;   /* o tamanho final e ajustado pela reducao (disco menor) */
+        int move;        /* so mudar de lugar (particao de recuperacao para o fim do disco) */
+        u64 t_elba;      /* move: onde ficam as entradas da GPT */
+        u32 t_esz;
     } m[AL_MAX];
+    u64 win_lo, win_hi;  /* restaurar uma particao: so grava neste trecho */
 } Align;
 
 /* trecho [pos, retorno) da origem: *dst = onde gravar no destino, ou ~0 = descartado */
@@ -483,6 +620,10 @@ static u64 al_seg(const Align *al, u64 pos, u64 end, u64 *dst)
 static int al_write(Dev *d, const Align *al, const u8 *buf, u32 len, u64 off, u64 limit)
 {
     u64 pos = off, end = off + len, dst, q, n;
+    if (al && al->win_hi) { /* so uma particao */
+        if (pos < al->win_lo) pos = al->win_lo;
+        if (end > al->win_hi) end = al->win_hi;
+    }
     for (; pos < end; pos = q) {
         q = al_seg(al, pos, end, &dst);
         if (dst == ~0ull || dst >= limit) continue;
@@ -505,6 +646,21 @@ static int al_read(Dev *d, const Align *al, u8 *buf, u32 len, u64 off, int *drop
     }
     return 0;
 }
+
+/* disco maior: aumentar a ultima particao (NTFS) */
+typedef struct {
+    int grow;
+    PEnt p;          /* particao a aumentar (inicio ja realinhado, se for o caso) */
+    u64 new_len;
+    int moved;       /* a particao de recuperacao foi para o fim do disco */
+    int ext;         /* logica: aumentar tambem a estendida */
+    u64 ext_new_len;
+    PTable t;
+} Expand;
+
+static int g_expanded; /* ultima restauracao/clone aumentou uma particao */
+static void plan_expand(Dev *src, u64 T, Align *al, Expand *ex);
+static void apply_expand(Dev *d, Expand *ex);
 
 /* definidas em alinhar.c (usa o leitor de arquivos e o registro, que vem depois) */
 static int g_aligned;

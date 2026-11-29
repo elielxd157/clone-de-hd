@@ -80,6 +80,8 @@ typedef struct ImgSrc {
     i64 ci[IMG_CACHE];
     u64 used[IMG_CACHE], tick;
     struct ImgSrc *parent; /* incremental: imagem base */
+    int ftr_part;          /* onde fica o rodape */
+    u64 ftr_off;
 } ImgSrc;
 
 static ImgSrc g_is;
@@ -113,6 +115,8 @@ static int imgsrc_try_index(ImgSrc *s, const char *path)
         u64 off;
         g2p(sizes, np, g, &part, &off);
         if (img_seek(&s->m, part, off) != 0 || img_read(&s->m, f, 6) != 0 || memcmp(f, "HDCEND", 6) != 0) goto fail;
+        s->ftr_part = part;
+        s->ftr_off = off;
     }
     free(raw);
     return 0;
@@ -167,6 +171,7 @@ static void imgsrc_init(ImgSrc *s, const char *path, int depth)
         progress((i + 1) * CHUNK_SIZE < s->h.size ? (i + 1) * CHUNK_SIZE : s->h.size, s->h.size,
                  i + 1 == s->h.nchunks);
     }
+    if (!s->ftr_part) { s->ftr_part = s->m.part; s->ftr_off = s->m.pos; } /* lida bloco a bloco */
     for (i = 0; i < IMG_CACHE; i++) {
         s->cache[i] = xalloc(CHUNK_SIZE);
         s->ci[i] = -1;

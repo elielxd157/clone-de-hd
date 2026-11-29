@@ -311,6 +311,8 @@ typedef struct {
     int hwfix;    /* preparar o Windows restaurado/clonado para outro hardware */
     const char *base; /* backup incremental: imagem base */
     int align;    /* realinhar particoes em 1 MB: 1 = sim, -1 = nao, 0 = so se o destino for SSD */
+    int no_expand; /* disco maior: nao aumentar a ultima particao */
+    int part;     /* restaurar so a particao N (1, 2, ...) da imagem; 0 = disco inteiro */
 } Opts;
 
 static int g_vss_used; /* ultimo backup usou VSS */

@@ -104,7 +104,7 @@ static int direct_ok(const char *path)
 static int img_open(Img *m, const char *path, int write, u64 limit)
 {
     memset(m, 0, sizeof(*m));
-    strncpy(m->base, path, sizeof(m->base) - 1);
+    snprintf(m->base, sizeof(m->base), "%s", path);
     m->part = 1;
     m->limit = limit;
     if (write) {
