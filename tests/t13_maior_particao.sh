@@ -31,7 +31,7 @@ dd if=gp1.img of=g.img bs=512 seek=$s1 conv=notrunc status=none; dd if=gp2.img o
 $HD backup g.img g.hdc -s 0 >/dev/null 2>&1
 head -c 600M /dev/zero > gb.img; $HD restore g.hdc gb.img -y > og.txt 2>&1
 n1=$(sgdisk -i 1 gb.img | awk '/Last sector/ {print $3}'); f2=$(sgdisk -i 2 gb.img | awk '/First sector/ {print $3}'); l2=$(sgdisk -i 2 gb.img | awk '/Last sector/ {print $3}')
-check "GPT: recuperacao movida para o fim do disco" bash -c "grep -q 'recuperacao movida' og.txt && [ $l2 -gt $(( 600*2048 - 2048 - 40 )) ]"
+check "GPT: recuperacao movida para o fim do disco" bash -c "grep -q 'movida para' og.txt && [ $l2 -gt $(( 600*2048 - 2048 - 40 )) ]"
 check "GPT: C: aumentado ate a recuperacao" bash -c "[ $n1 -eq $(( f2 - 1 )) ] && sgdisk -v gb.img 2>&1 | grep -q 'No problems found'"
 dd if=gb.img of=x1.img bs=512 skip=2048 count=$(( n1 - 2048 + 1 )) status=none; dd if=gb.img of=x2.img bs=512 skip=$f2 count=$(( l2 - f2 + 1 )) status=none
 check "GPT: C: integro e maior, arquivos intactos" bash -c "ntfsfix -d x1.img >/dev/null 2>&1 && [ \$(volsize x1.img) -gt 500000000 ] && ntfscat x1.img dados.bin | cmp - dados.bin"

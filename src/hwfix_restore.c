@@ -381,7 +381,7 @@ static int rs_consume(Pipe *p, Slot *sl)
 {
     RsCtx *c = p->ctx;
     u64 off = sl->idx * CHUNK_SIZE;
-    if (c->d && sl->out && off < c->limit &&
+    if (c->d && sl->out && (off < c->limit || (c->al && c->al->n)) &&
         (c->al && (c->al->n || c->al->win_hi) ? al_write(c->d, c->al, sl->out, sl->len, off, c->limit)
                            : dev_pwrite(c->d, sl->out, off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len, off)) != 0) {
         char msg[200];
@@ -669,6 +669,7 @@ static void cmd_restore(const char *path, const char *dst, Opts *o)
             pl = &plan;
         }
         if (align) plan_align(&v, pl, &al);
+        al_merge(&al, pl);
         if (T > h.size && !o->no_expand) plan_expand(&v, T, &al, &ex);
         imgsrc_close();
     }

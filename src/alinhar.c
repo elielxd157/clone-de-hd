@@ -142,6 +142,12 @@ static void plan_align(Dev *src, Plan *sh, Align *al)
         int fs, by = 0;
         char why[200];
         if (!(pe->start % MIB)) continue;
+        if (sh && sh->mv.n) { /* disco menor com particoes trazidas para tras: elas ja ficam em 1 MB */
+            int k, skip = 0;
+            for (k = 0; k < sh->mv.n; k++)
+                if (sh->mv.m[k].p.start == pe->start) skip = 1;
+            if (skip) continue;
+        }
         min = fs_min_len(src, pe, &fs, why);
         if (!min) {
             printf("  particao em %llu KB: mantida no lugar (%s)\n", (unsigned long long)(pe->start >> 10), why);
@@ -222,23 +228,36 @@ static void apply_align(Dev *d, Align *al)
     for (i = 0; i < al->n && al->m[i].move; i++)
         ;
     if (i < al->n) printf("  Realinhando particoes em 1 MB...\n");
+    else printf("  Mudando particoes de lugar...\n");
     z = xalloc(MIB);
     memset(z, 0, MIB);
     for (i = 0; i < al->n; i++) {
         u64 ns = al->m[i].new_start, os = al->m[i].p.start, nl = al->m[i].new_len;
         u8 *e;
-        if (al->m[i].move) { /* GPT: particao de recuperacao levada para o fim do disco */
-            u8 ge[128];
-            u64 at = al->m[i].t_elba * ss + (u64)al->m[i].p.idx * al->m[i].t_esz;
-            if (dev_read_any(d, ns, 512, sec) == 0 && !memcmp(sec + 3, "NTFS    ", 8)) {
-                put64(sec + 0x1C, ns / ss);
+        if (al->m[i].move == 2) continue; /* particao reduzida: o resto e com apply_shrink */
+        if (al->m[i].move) { /* particao inteira em outro lugar */
+            if (dev_read_any(d, ns, 512, sec) == 0 &&
+                (!memcmp(sec + 3, "NTFS    ", 8) || !memcmp(sec + 82, "FAT32   ", 8))) {
+                put32(sec + 0x1C, (u32)(ns / ss)); /* setores ocultos */
                 dev_write_any(d, ns, 512, sec);
             }
-            if (dev_read_any(d, at, 128, ge) != 0) die("falha ao ler a GPT");
-            put64(ge + 32, ns / ss);
-            put64(ge + 40, (ns + nl) / ss - 1);
-            if (dev_write_any(d, at, 128, ge) != 0) die("falha ao gravar a GPT");
-            printf("  Particao de recuperacao movida para o fim do disco (%llu MB).\n", (unsigned long long)(ns >> 20));
+            if (al->m[i].t_esz) { /* GPT */
+                u8 ge[128];
+                u64 at = al->m[i].t_elba * ss + (u64)al->m[i].p.idx * al->m[i].t_esz;
+                if (dev_read_any(d, at, 128, ge) != 0) die("falha ao ler a GPT");
+                put64(ge + 32, ns / ss);
+                put64(ge + 40, (ns + nl) / ss - 1);
+                if (dev_write_any(d, at, 128, ge) != 0) die("falha ao gravar a GPT"); /* CRCs: fix_gpt */
+            } else { /* MBR (so particoes primarias sao movidas) */
+                if (dev_read_any(d, 0, 512, sec) != 0) die("falha ao ler o MBR");
+                e = sec + 446 + 16 * al->m[i].p.idx;
+                put32(e + 8, (u32)(ns / ss));
+                e[1] = 0xFE; e[2] = 0xFF; e[3] = 0xFF;
+                e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;
+                if (dev_write_any(d, 0, 512, sec) != 0) die("falha ao gravar o MBR");
+            }
+            printf("  Particao em %llu MB movida para %llu MB.\n", (unsigned long long)(os >> 20),
+                   (unsigned long long)(ns >> 20));
             continue;
         }
         /* trecho antigo (antes do novo inicio) fica zerado */
@@ -260,15 +279,15 @@ static void apply_align(Dev *d, Align *al)
         if (dev_write_any(d, al->m[i].p.tbl_off, 512, sec) != 0) die("falha ao gravar a tabela de particoes");
     }
     xfree(z);
-    for (i = 0; i < al->n && al->m[i].move; i++)
+    for (i = 0; i < al->n && (al->m[i].move == 2 || (al->m[i].move == 1 && al->m[i].t_esz)); i++)
         ;
-    if (i == al->n) { g_aligned = 0; return; } /* so houve mudanca de lugar (GPT) */
+    if (i == al->n) { g_aligned = 0; return; } /* GPT: o Windows identifica as particoes pelo GUID */
     if (dev_read_any(d, 0, 512, mbr) == 0) {
         int n = fix_mounted(d, al, le32(mbr + 0x1B8));
         if (n) printf("    %d letra(s) de unidade atualizada(s) no registro do Windows (MountedDevices).\n", n);
     }
     for (i = 0, g_aligned = 0; i < al->n; i++) g_aligned += !al->m[i].move;
-    printf("  %d particao(oes) realinhada(s) em 1 MB.\n", g_aligned);
+    if (g_aligned) printf("  %d particao(oes) realinhada(s) em 1 MB.\n", g_aligned);
 }
 
 /* realinhar? 1 = sim. o->align: 1 = sempre, -1 = nunca, 0 = so se o destino for SSD */
@@ -451,4 +470,12 @@ static void apply_expand(Dev *d, Expand *ex)
         printf("  Se o Windows avisar que a recuperacao (WinRE) esta desativada, rode como Administrador:\n"
                "  reagentc /disable  e depois  reagentc /enable\n");
     g_expanded = 1;
+}
+
+/* junta as particoes movidas pelo plano de disco menor ao mapa de gravacao */
+static void al_merge(Align *al, const Plan *pl)
+{
+    int i;
+    if (!pl) return;
+    for (i = 0; i < pl->mv.n && al->n < AL_MAX; i++) al->m[al->n++] = pl->mv.m[i];
 }

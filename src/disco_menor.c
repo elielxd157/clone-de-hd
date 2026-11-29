@@ -98,6 +98,29 @@ static int list_parts(Dev *d, PTable *t)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* realinhamento das particoes em 1 MB (SSD / HD de setor 4K)          */
+/* ------------------------------------------------------------------ */
+
+/* Particoes criadas pelo XP comecam no setor 63: num SSD cada bloco de 4 KB do NTFS
+   cai sobre dois blocos fisicos. Ao gravar o destino, cada particao desalinhada passa
+   a comecar no proximo MB e termina no mesmo lugar (perde ate 1 MB no fim, que precisa
+   estar livre). Os dados da particao sao gravados deslocados; o resto, no lugar. */
+#define AL_MAX 32
+typedef struct {
+    int n;
+    struct {
+        PEnt p;          /* posicao original */
+        int fs;          /* 1 = NTFS, 2 = FAT32 */
+        u64 new_start, new_len, old_end;
+        int by_shrink;   /* o tamanho final e ajustado pela reducao (disco menor) */
+        int move;        /* 1 = so mudar de lugar (inteira); 2 = so descartar o fim (particao reduzida) */
+        u64 t_elba;      /* move: onde ficam as entradas da GPT */
+        u32 t_esz;
+    } m[AL_MAX];
+    u64 win_lo, win_hi;  /* restaurar uma particao: so grava neste trecho */
+} Align;
+
 typedef struct {
     int active;      /* destino menor: precisa reduzir */
     int has_part;    /* ha uma particao a reduzir */
@@ -108,6 +131,7 @@ typedef struct {
     int ext_shrink;
     u64 ext_new_len;
     PTable t;
+    Align mv;        /* particoes que vem depois da reduzida, trazidas para tras */
 } Plan;
 
 static u64 round_up(u64 v, u64 a) { return (v + a - 1) / a * a; }
@@ -180,6 +204,81 @@ static u64 fs_min_len(Dev *img, PEnt *pe, int *fs, char *why)
     return 0;
 }
 
+/* destino menor com particoes depois do C: (recuperacao, D: de fabrica...): reduz uma
+   particao NTFS/FAT32 do meio e traz as seguintes para logo depois dela. 0 = plano feito */
+static int plan_compact(Dev *img, u64 new_end, Plan *pl, char *why, size_t wn)
+{
+    PTable *t = &pl->t;
+    int ord[128], n = t->n, i, j, k, best = -1, bfs = 0;
+    u64 bmin = 0, bne = 0;
+    char w[200], s1[32], s2[32];
+    for (i = 0; i < n; i++) ord[i] = i;
+    for (i = 0; i < n; i++) /* por posicao no disco */
+        for (j = i + 1; j < n; j++)
+            if (t->p[ord[j]].start < t->p[ord[i]].start) { k = ord[i]; ord[i] = ord[j]; ord[j] = k; }
+    for (i = n - 1; i >= 0; i--) {
+        PEnt *c = &t->p[ord[i]];
+        u64 after = 0, ne, min;
+        int fs, bad = 0;
+        if (i == n - 1) continue; /* a ultima sozinha e o plano normal */
+        for (j = i + 1; j < n; j++) {
+            if (t->p[ord[j]].logical) bad = 1;
+            after += round_up(t->p[ord[j]].len, MIB);
+        }
+        if (bad || c->logical || after + MIB > new_end) continue;
+        ne = (new_end - after) / MIB * MIB;
+        if (ne <= c->start + MIB) continue;
+        if (!(min = fs_min_len(img, c, &fs, w)) || c->start + min > ne) continue;
+        if (best < 0 || c->len > t->p[best].len) { best = ord[i]; bfs = fs; bmin = min; bne = ne; }
+    }
+    if (best < 0) {
+        snprintf(why, wn, "nenhuma particao antes das ultimas pode ser reduzida o bastante (os dados nao cabem, "
+                 "ha particoes logicas, ou o sistema de arquivos nao e NTFS/FAT32)");
+        return -1;
+    }
+    (void)bmin;
+    pl->has_part = 1;
+    pl->fs = bfs;
+    pl->p = t->p[best];
+    pl->new_len = bne - pl->p.start;
+    memset(&pl->mv, 0, sizeof(pl->mv));
+    /* o fim da particao reduzida nao e gravado (esta livre e as seguintes vao para la) */
+    pl->mv.m[0].p = pl->p;
+    pl->mv.m[0].new_start = pl->p.start;
+    pl->mv.m[0].new_len = pl->new_len;
+    pl->mv.m[0].old_end = pl->p.start + pl->p.len;
+    pl->mv.m[0].move = 2;
+    pl->mv.n = 1;
+    fmt_size(pl->p.len, s1);
+    fmt_size(pl->new_len, s2);
+    printf("\nO disco de destino e menor que o original. Plano:\n");
+    printf("  Particao em %llu MB (%s) sera reduzida de %s para %s.\n", (unsigned long long)(pl->p.start >> 20),
+           bfs == 1 ? "NTFS" : "FAT32", s1, s2);
+    {
+        u64 pos = bne;
+        for (i = 0; i < n; i++) {
+            PEnt *q = &t->p[ord[i]];
+            if (q->start <= pl->p.start || pl->mv.n >= AL_MAX) continue;
+            pl->mv.m[pl->mv.n].p = *q;
+            pl->mv.m[pl->mv.n].new_start = pos;
+            pl->mv.m[pl->mv.n].new_len = q->len;
+            pl->mv.m[pl->mv.n].old_end = q->start + q->len;
+            pl->mv.m[pl->mv.n].move = 1;
+            pl->mv.m[pl->mv.n].t_elba = t->gpt ? t->gpt_elba : 0;
+            pl->mv.m[pl->mv.n].t_esz = t->gpt ? t->gpt_esz : 0;
+            fmt_size(q->len, s1);
+            printf("  Particao de %s (em %llu MB) vai para %llu MB, logo depois dela.\n", s1,
+                   (unsigned long long)(q->start >> 20), (unsigned long long)(pos >> 20));
+            pos += round_up(q->len, MIB);
+            pl->mv.n++;
+        }
+    }
+    printf("  Todos os dados usados cabem.\n");
+    printf("  Obs.: se depois o Windows disser que a recuperacao (WinRE) esta desativada, rode como\n"
+           "  Administrador:  reagentc /disable  e depois  reagentc /enable\n");
+    return 0;
+}
+
 /* analisa se a imagem cabe num disco de T bytes; morre com explicacao se nao */
 static void plan_shrink(Dev *img, u64 T, Plan *pl)
 {
@@ -230,6 +329,8 @@ static void plan_shrink(Dev *img, u64 T, Plan *pl)
     }
     if (ncross > 1 || bad || need_disk > T || pl->t.p[cross].start >= pl->new_end ||
         pl->t.p[cross].start + MIB > pl->new_end) {
+        char w2[300];
+        if (plan_compact(img, pl->new_end, pl, w2, sizeof(w2)) == 0) return;
         fmt_size(T, s1);
         fmt_size(need_disk, s2);
         if (bad)
@@ -572,28 +673,6 @@ static void apply_shrink(Dev *d, Plan *pl)
     printf("  Tabela de particoes ajustada.\n");
 }
 
-/* ------------------------------------------------------------------ */
-/* realinhamento das particoes em 1 MB (SSD / HD de setor 4K)          */
-/* ------------------------------------------------------------------ */
-
-/* Particoes criadas pelo XP comecam no setor 63: num SSD cada bloco de 4 KB do NTFS
-   cai sobre dois blocos fisicos. Ao gravar o destino, cada particao desalinhada passa
-   a comecar no proximo MB e termina no mesmo lugar (perde ate 1 MB no fim, que precisa
-   estar livre). Os dados da particao sao gravados deslocados; o resto, no lugar. */
-#define AL_MAX 32
-typedef struct {
-    int n;
-    struct {
-        PEnt p;          /* posicao original */
-        int fs;          /* 1 = NTFS, 2 = FAT32 */
-        u64 new_start, new_len, old_end;
-        int by_shrink;   /* o tamanho final e ajustado pela reducao (disco menor) */
-        int move;        /* so mudar de lugar (particao de recuperacao para o fim do disco) */
-        u64 t_elba;      /* move: onde ficam as entradas da GPT */
-        u32 t_esz;
-    } m[AL_MAX];
-    u64 win_lo, win_hi;  /* restaurar uma particao: so grava neste trecho */
-} Align;
 
 /* trecho [pos, retorno) da origem: *dst = onde gravar no destino, ou ~0 = descartado */
 static u64 al_seg(const Align *al, u64 pos, u64 end, u64 *dst)
@@ -635,13 +714,13 @@ static int al_write(Dev *d, const Align *al, const u8 *buf, u32 len, u64 off, u6
 }
 
 /* le de volta do destino o que veio da posicao "off" da origem; 1 = tem trecho descartado */
-static int al_read(Dev *d, const Align *al, u8 *buf, u32 len, u64 off, int *dropped)
+static int al_read(Dev *d, const Align *al, u8 *buf, u32 len, u64 off, u64 limit, int *dropped)
 {
     u64 pos = off, end = off + len, dst, q;
     *dropped = 0;
     for (; pos < end; pos = q) {
         q = al_seg(al, pos, end, &dst);
-        if (dst == ~0ull) { *dropped = 1; continue; }
+        if (dst == ~0ull || dst + (q - pos) > limit) { *dropped = 1; continue; }
         if (dev_pread(d, buf + (pos - off), (u32)(q - pos), dst) != 0) return -1;
     }
     return 0;
@@ -668,3 +747,4 @@ static void plan_align(Dev *src, Plan *sh, Align *al);
 static void apply_align(Dev *d, Align *al);
 static int want_align(Opts *o, Dev *dst);
 static void ssd_advice(Dev *d, int zero_free);
+static void al_merge(Align *al, const Plan *pl);

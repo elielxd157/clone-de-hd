@@ -349,6 +349,12 @@ normal. Para copiar mesmo assim: desmarque a opção na interface ou use
 
 ## Restaurar em disco menor
 
+- **Partições depois do C:** (recuperação do Windows, "D:" de fábrica...): se elas
+  ficariam fora do disco menor, o hdclone reduz o C: e traz as seguintes para logo
+  depois dele (em 1 MB), ajustando a tabela (GPT ou MBR) e, em MBR, as letras de unidade
+  no registro do Windows. Se depois o Windows disser que a recuperação (WinRE) está
+  desativada: `reagentc /disable` e `reagentc /enable` como Administrador.
+
 Exemplo: HD de 500 GB com 60 GB usados, restaurado num SSD de 120 GB.
 
 1. Antes de gravar qualquer coisa, o hdclone lê a tabela de partições e o mapa de

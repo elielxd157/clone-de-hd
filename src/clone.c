@@ -29,8 +29,8 @@ static int cl_consume(Pipe *p, Slot *sl)
     const u8 *data = NULL;
     if (sl->type == T_PENDING) data = sl->buf;
     else if (sl->type == CH_ZERO || (sl->type == CH_FREE && c->bk.o->zero_free)) data = c->zeros;
-    if (data && off < c->limit) {
-        u32 n = off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len;
+    if (data && (off < c->limit || (c->al && c->al->n))) {
+        u32 n = off >= c->limit ? 0 : off + sl->len > c->limit ? (u32)(c->limit - off) : sl->len;
         if ((c->al && c->al->n ? al_write(c->t, c->al, data, sl->len, off, c->limit) : dev_pwrite(c->t, data, n, off)) != 0) {
             char msg[200];
             snprintf(msg, sizeof(msg), "falha de escrita no disco de destino na posicao %llu MB",
@@ -38,7 +38,7 @@ static int cl_consume(Pipe *p, Slot *sl)
             pipe_fail(p, msg);
             return -1;
         }
-        if (n == sl->len) {
+        if (n == sl->len || (c->al && c->al->n)) {
             c->crc[sl->idx] = data == c->zeros ? (u32)crc32(0, c->zeros, n) : sl->crc;
             c->wrote[sl->idx] = 1;
         }
@@ -109,6 +109,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
     }
     memset(&al, 0, sizeof(al));
     if (want_align(o, &td) && td.sector == 512) plan_align(&sd, pl, &al);
+    al_merge(&al, pl);
     memset(&ex, 0, sizeof(ex));
     if (T > sd.size && !o->no_expand) plan_expand(&sd, T, &al, &ex);
     if (!o->yes) {
@@ -162,7 +163,7 @@ static void cmd_clone(const char *src, const char *dst, Opts *o)
             u32 len = (u32)((sd.size - off) < CHUNK_SIZE ? (sd.size - off) : CHUNK_SIZE);
             if (g_cancel) die("Operacao cancelada pelo usuario.");
             int drop = 0, r = 0;
-            if (cc.wrote[i]) r = al.n ? al_read(&td, &al, buf, len, off, &drop) : dev_pread(&td, buf, len, off);
+            if (cc.wrote[i]) r = al.n ? al_read(&td, &al, buf, len, off, T, &drop) : dev_pread(&td, buf, len, off);
             if (cc.wrote[i] && !drop && (r != 0 || (u32)crc32(0, buf, len) != cc.crc[i])) {
                 snprintf(msg, sizeof(msg), "o disco de destino NAO confere na posicao %llu MB (disco com defeito?)",
                          (unsigned long long)(off >> 20));
